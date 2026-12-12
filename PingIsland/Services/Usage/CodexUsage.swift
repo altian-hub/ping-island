@@ -45,10 +45,48 @@ enum CodexUsageLoader {
         let modifiedAt: Date
     }
 
+    /// Bytes read per backward step when scanning a rollout file from its end.
+    nonisolated static let tailChunkSize = 256 * 1024
+    /// Most bytes scanned per file. Rate-limit events repeat after every turn,
+    /// so a file that has none in its last few MB is treated as having none.
+    nonisolated static let maxBytesScannedPerFile = 8 * 1024 * 1024
+    /// Most files opened per load when the newest ones carry no rate limits.
+    nonisolated static let maxFilesScanned = 64
+    /// A load that finished this recently is reused instead of scanning again.
+    nonisolated static let resultReuseInterval: TimeInterval = 5
+
+    private struct CachedResult {
+        let finishedAt: Date
+        let snapshot: CodexUsageSnapshot?
+    }
+
+    /// Serializes loads so refreshes that pile up (60 s timer + notch open;
+    /// `Task.detached` is not cancelled with its parent) wait for the running
+    /// scan and then reuse its result instead of stacking new scans.
+    private nonisolated static let loadLock = NSLock()
+    private nonisolated(unsafe) static var cachedResults: [String: CachedResult] = [:]
+
     nonisolated static func load(
         fromRootURL rootURL: URL = defaultRootURL,
         fileManager: FileManager = .default
     ) throws -> CodexUsageSnapshot? {
+        loadLock.lock()
+        defer { loadLock.unlock() }
+
+        let cacheKey = rootURL.standardizedFileURL.path
+        if let cached = cachedResults[cacheKey],
+           Date().timeIntervalSince(cached.finishedAt) < resultReuseInterval {
+            return cached.snapshot
+        }
+
+        let snapshot = scan(rootURL: rootURL, fileManager: fileManager)
+        if !Task.isCancelled {
+            cachedResults[cacheKey] = CachedResult(finishedAt: Date(), snapshot: snapshot)
+        }
+        return snapshot
+    }
+
+    private nonisolated static func scan(rootURL: URL, fileManager: FileManager) -> CodexUsageSnapshot? {
         guard fileManager.fileExists(atPath: rootURL.path),
               let enumerator = fileManager.enumerator(
                 at: rootURL,
@@ -87,7 +125,14 @@ enum CodexUsageLoader {
         var bestSnapshot: CodexUsageSnapshot?
         var bestCapturedAt: Date = .distantPast
 
-        for candidate in sortedCandidates {
+        // Newest first. An event is written no later than its file's mtime, so
+        // once the best capture is at least as new as the next file's mtime, no
+        // older file can beat it.
+        for candidate in sortedCandidates.prefix(maxFilesScanned) {
+            if Task.isCancelled { break }
+            if bestSnapshot != nil, candidate.modifiedAt <= bestCapturedAt {
+                break
+            }
             guard let snapshot = loadLatestSnapshot(from: candidate.fileURL, modifiedAt: candidate.modifiedAt) else {
                 continue
             }
@@ -101,20 +146,80 @@ enum CodexUsageLoader {
         return bestSnapshot
     }
 
-    private nonisolated static func loadLatestSnapshot(from fileURL: URL, modifiedAt: Date) -> CodexUsageSnapshot? {
-        guard let contents = try? String(contentsOf: fileURL, encoding: .utf8) else {
+    /// Reads the file backwards in chunks and returns the last rate-limit
+    /// snapshot it holds. Only the tail is read in the common case.
+    nonisolated static func loadLatestSnapshot(from fileURL: URL, modifiedAt: Date) -> CodexUsageSnapshot? {
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
+            return nil
+        }
+        defer { try? handle.close() }
+
+        guard let fileSize = try? handle.seekToEnd(), fileSize > 0 else {
             return nil
         }
 
-        var latestSnapshot: CodexUsageSnapshot?
-        contents.enumerateLines { line, _ in
-            guard let snapshot = snapshot(from: line, filePath: fileURL.path, fallbackTimestamp: modifiedAt) else {
-                return
+        let scanFloor = fileSize > UInt64(maxBytesScannedPerFile)
+            ? fileSize - UInt64(maxBytesScannedPerFile)
+            : 0
+        var position = fileSize
+        // Bytes after `position` that do not yet form a complete line.
+        var carry = Data()
+
+        while position > scanFloor {
+            let readStart = position > scanFloor + UInt64(tailChunkSize)
+                ? position - UInt64(tailChunkSize)
+                : scanFloor
+            let length = Int(position - readStart)
+            guard (try? handle.seek(toOffset: readStart)) != nil,
+                  let chunk = try? handle.read(upToCount: length) else {
+                return nil
             }
-            latestSnapshot = snapshot
+            position = readStart
+
+            var buffer = chunk
+            buffer.append(carry)
+
+            // Lines fully inside `buffer`: everything after its first newline,
+            // unless we have reached the start of the scanned region.
+            let reachedStart = position == scanFloor && scanFloor == 0
+            var lineEnd = buffer.endIndex
+            var searchEnd = buffer.endIndex
+            while let newline = buffer[buffer.startIndex..<searchEnd].lastIndex(of: 0x0A) {
+                let line = buffer[buffer.index(after: newline)..<lineEnd]
+                if let snapshot = snapshot(fromLineData: line, filePath: fileURL.path, fallbackTimestamp: modifiedAt) {
+                    return snapshot
+                }
+                lineEnd = newline
+                searchEnd = newline
+            }
+            let head = buffer[buffer.startIndex..<lineEnd]
+            if reachedStart {
+                return snapshot(fromLineData: head, filePath: fileURL.path, fallbackTimestamp: modifiedAt)
+            }
+            carry = Data(head)
         }
-        return latestSnapshot
+
+        return nil
     }
+
+    private nonisolated static func snapshot(
+        fromLineData line: Data,
+        filePath: String,
+        fallbackTimestamp: Date
+    ) -> CodexUsageSnapshot? {
+        // Cheap pre-filter: skip JSON decoding for lines that cannot match.
+        guard !line.isEmpty,
+              line.range(of: tokenCountMarker) != nil else {
+            return nil
+        }
+        return snapshot(
+            from: String(decoding: line, as: UTF8.self),
+            filePath: filePath,
+            fallbackTimestamp: fallbackTimestamp
+        )
+    }
+
+    private nonisolated static let tokenCountMarker = Data("token_count".utf8)
 
     private nonisolated static func snapshot(from line: String, filePath: String, fallbackTimestamp: Date) -> CodexUsageSnapshot? {
         guard let object = jsonObject(for: line),
@@ -200,10 +305,15 @@ enum CodexUsageLoader {
             return nil
         }
 
+        return isoFormatter.date(from: string)
+    }
+
+    // ISO8601DateFormatter is thread-safe for parsing.
+    private nonisolated(unsafe) static let isoFormatter: ISO8601DateFormatter = {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter.date(from: string)
-    }
+        return formatter
+    }()
 
     private nonisolated static func number(from value: Any?) -> Double? {
         switch value {

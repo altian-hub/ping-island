@@ -221,7 +221,8 @@ final class RemoteConnectorManager: ObservableObject {
                     )
                     self.handleConnectionFailure(
                         endpointID: endpointID,
-                        credentialSource: credential.source
+                        credentialSource: credential.source,
+                        errorDescription: error.localizedDescription
                     )
                     self.logger.error(
                         "Remote connect failed endpoint=\(endpoint.id.uuidString, privacy: .public) title=\(endpoint.resolvedTitle, privacy: .public) target=\(endpoint.sshTarget, privacy: .public) stage=\(stage, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
@@ -233,7 +234,8 @@ final class RemoteConnectorManager: ObservableObject {
                         lastError: errorDescription,
                         requiresPassword: shouldRequirePasswordAfterConnectionFailure(
                             endpointID: endpointID,
-                            credentialSource: credential.source
+                            credentialSource: credential.source,
+                            errorDescription: error.localizedDescription
                         )
                     )
                 }
@@ -311,7 +313,8 @@ final class RemoteConnectorManager: ObservableObject {
                         : error.localizedDescription
                     self.handleConnectionFailure(
                         endpointID: endpointID,
-                        credentialSource: credential.source
+                        credentialSource: credential.source,
+                        errorDescription: error.localizedDescription
                     )
                     self.logger.error(
                         "Remote bridge uninstall failed endpoint=\(endpoint.id.uuidString, privacy: .public) title=\(endpoint.resolvedTitle, privacy: .public) target=\(endpoint.sshTarget, privacy: .public) stage=\(stage, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
@@ -323,7 +326,8 @@ final class RemoteConnectorManager: ObservableObject {
                         lastError: errorDescription,
                         requiresPassword: self.shouldRequirePasswordAfterConnectionFailure(
                             endpointID: endpointID,
-                            credentialSource: credential.source
+                            credentialSource: credential.source,
+                            errorDescription: error.localizedDescription
                         )
                     )
                 }
@@ -699,29 +703,20 @@ final class RemoteConnectorManager: ObservableObject {
                     relativePath: profile.configurationRelativePaths[0],
                     homeDirectory: probe.homeDirectory
                 )
-                let existingConfig = try? await RemoteSSHCommandRunner.readRemoteFile(
-                    target: endpoint.sshTarget,
-                    port: endpoint.sshPort,
+                try await updateRemoteConfiguration(
+                    endpoint: endpoint,
                     remotePath: remoteConfigPath,
-                    password: password
-                )
-                let updatedData = HookInstaller.updatedConfigurationData(
-                    existingData: existingConfig?.isEmpty == true ? nil : existingConfig,
-                    profile: profile,
-                    customCommand: remoteCommand,
-                    installing: true,
-                    removingCommandPrefixes: ["/Users/"]
-                )
-                logger.debug(
-                    "Remote bootstrap preparing hook config endpoint=\(endpoint.id.uuidString, privacy: .public) profile=\(profile.id, privacy: .public) remotePath=\(remoteConfigPath, privacy: .public) hasExistingConfig=\(existingConfig?.isEmpty == false, privacy: .public) updatedConfigBytes=\(updatedData.count, privacy: .public)"
-                )
-                try await RemoteSSHCommandRunner.writeRemoteFile(
-                    target: endpoint.sshTarget,
-                    port: endpoint.sshPort,
-                    remotePath: remoteConfigPath,
-                    contents: updatedData,
-                    password: password
-                )
+                    password: password,
+                    createIfMissing: true,
+                    profileID: profile.id
+                ) { existingConfig in
+                    HookInstaller.updatedConfigurationData(
+                        existingData: existingConfig,
+                        profile: profile,
+                        customCommand: remoteCommand,
+                        installing: true
+                    )
+                }
             case .hookDirectory:
                 let remoteDirectoryPath = Self.remoteConfigurationPath(
                     relativePath: profile.configurationRelativePaths[0],
@@ -757,24 +752,19 @@ final class RemoteConnectorManager: ObservableObject {
                         relativePath: activationPath,
                         homeDirectory: probe.homeDirectory
                     )
-                    let existingActivationConfig = try? await RemoteSSHCommandRunner.readRemoteFile(
-                        target: endpoint.sshTarget,
-                        port: endpoint.sshPort,
+                    try await updateRemoteConfiguration(
+                        endpoint: endpoint,
                         remotePath: remoteActivationPath,
-                        password: password
-                    )
-                    let updatedActivationData = HookInstaller.updatedInternalHookConfigurationData(
-                        existingData: existingActivationConfig?.isEmpty == true ? nil : existingActivationConfig,
-                        entryName: entryName,
-                        installing: true
-                    )
-                    try await RemoteSSHCommandRunner.writeRemoteFile(
-                        target: endpoint.sshTarget,
-                        port: endpoint.sshPort,
-                        remotePath: remoteActivationPath,
-                        contents: updatedActivationData,
-                        password: password
-                    )
+                        password: password,
+                        createIfMissing: true,
+                        profileID: profile.id
+                    ) { existingActivationConfig in
+                        HookInstaller.updatedInternalHookConfigurationData(
+                            existingData: existingActivationConfig,
+                            entryName: entryName,
+                            installing: true
+                        )
+                    }
                 }
             case .pluginFile:
                 continue
@@ -805,37 +795,20 @@ final class RemoteConnectorManager: ObservableObject {
                     relativePath: profile.configurationRelativePaths[0],
                     homeDirectory: probe.homeDirectory
                 )
-                let configExists = try await RemoteSSHCommandRunner.remoteFileExists(
-                    target: endpoint.sshTarget,
-                    port: endpoint.sshPort,
+                try await updateRemoteConfiguration(
+                    endpoint: endpoint,
                     remotePath: remoteConfigPath,
-                    password: password
-                )
-                guard configExists else {
-                    logger.debug(
-                        "Remote uninstall skipped missing hook config endpoint=\(endpoint.id.uuidString, privacy: .public) profile=\(profile.id, privacy: .public) remotePath=\(remoteConfigPath, privacy: .public)"
+                    password: password,
+                    createIfMissing: false,
+                    profileID: profile.id
+                ) { existingConfig in
+                    HookInstaller.updatedConfigurationData(
+                        existingData: existingConfig,
+                        profile: profile,
+                        customCommand: "",
+                        installing: false
                     )
-                    continue
                 }
-                let existingConfig = try await RemoteSSHCommandRunner.readRemoteFile(
-                    target: endpoint.sshTarget,
-                    port: endpoint.sshPort,
-                    remotePath: remoteConfigPath,
-                    password: password
-                )
-                let updatedData = HookInstaller.updatedConfigurationData(
-                    existingData: existingConfig.isEmpty ? nil : existingConfig,
-                    profile: profile,
-                    customCommand: "",
-                    installing: false
-                )
-                try await RemoteSSHCommandRunner.writeRemoteFile(
-                    target: endpoint.sshTarget,
-                    port: endpoint.sshPort,
-                    remotePath: remoteConfigPath,
-                    contents: updatedData,
-                    password: password
-                )
 
             case .hookDirectory:
                 let remoteDirectoryPath = Self.remoteConfigurationPath(
@@ -857,36 +830,19 @@ final class RemoteConnectorManager: ObservableObject {
                         relativePath: activationPath,
                         homeDirectory: probe.homeDirectory
                     )
-                    let activationConfigExists = try await RemoteSSHCommandRunner.remoteFileExists(
-                        target: endpoint.sshTarget,
-                        port: endpoint.sshPort,
+                    try await updateRemoteConfiguration(
+                        endpoint: endpoint,
                         remotePath: remoteActivationPath,
-                        password: password
-                    )
-                    guard activationConfigExists else {
-                        logger.debug(
-                            "Remote uninstall skipped missing activation config endpoint=\(endpoint.id.uuidString, privacy: .public) profile=\(profile.id, privacy: .public) remotePath=\(remoteActivationPath, privacy: .public)"
+                        password: password,
+                        createIfMissing: false,
+                        profileID: profile.id
+                    ) { existingActivationConfig in
+                        HookInstaller.updatedInternalHookConfigurationData(
+                            existingData: existingActivationConfig,
+                            entryName: entryName,
+                            installing: false
                         )
-                        continue
                     }
-                    let existingActivationConfig = try await RemoteSSHCommandRunner.readRemoteFile(
-                        target: endpoint.sshTarget,
-                        port: endpoint.sshPort,
-                        remotePath: remoteActivationPath,
-                        password: password
-                    )
-                    let updatedActivationData = HookInstaller.updatedInternalHookConfigurationData(
-                        existingData: existingActivationConfig.isEmpty ? nil : existingActivationConfig,
-                        entryName: entryName,
-                        installing: false
-                    )
-                    try await RemoteSSHCommandRunner.writeRemoteFile(
-                        target: endpoint.sshTarget,
-                        port: endpoint.sshPort,
-                        remotePath: remoteActivationPath,
-                        contents: updatedActivationData,
-                        password: password
-                    )
                 }
 
             case .pluginFile:
@@ -909,6 +865,106 @@ final class RemoteConnectorManager: ObservableObject {
         logger.notice(
             "Remote uninstall completed endpoint=\(endpoint.id.uuidString, privacy: .public) target=\(endpoint.sshTarget, privacy: .public)"
         )
+    }
+
+    /// Reads a remote JSON config, applies `transform`, and writes the result
+    /// back only when it changes.
+    ///
+    /// A failed SSH read aborts with an error instead of being treated as
+    /// "no config", and a non-empty file that is not valid JSON is never
+    /// overwritten. The write goes to a temp file beside the target and is
+    /// moved into place; the first change keeps a one-time
+    /// `<file>.ping-island.bak` copy of the old content.
+    private func updateRemoteConfiguration(
+        endpoint: RemoteEndpoint,
+        remotePath: String,
+        password: String?,
+        createIfMissing: Bool,
+        profileID: String,
+        transform: (Data?) -> Data
+    ) async throws {
+        let exists = try await RemoteSSHCommandRunner.remoteFileExists(
+            target: endpoint.sshTarget,
+            port: endpoint.sshPort,
+            remotePath: remotePath,
+            password: password
+        )
+        if !exists && !createIfMissing {
+            logger.debug(
+                "Remote config update skipped missing file endpoint=\(endpoint.id.uuidString, privacy: .public) profile=\(profileID, privacy: .public) remotePath=\(remotePath, privacy: .public)"
+            )
+            return
+        }
+
+        var existingData: Data?
+        if exists {
+            existingData = try await RemoteSSHCommandRunner.readRemoteFile(
+                target: endpoint.sshTarget,
+                port: endpoint.sshPort,
+                remotePath: remotePath,
+                password: password
+            )
+        }
+
+        if HookInstaller.isUnmodifiableConfiguration(existingData) {
+            logger.error(
+                "Remote config is not valid JSON; leaving it unchanged endpoint=\(endpoint.id.uuidString, privacy: .public) profile=\(profileID, privacy: .public) remotePath=\(remotePath, privacy: .public)"
+            )
+            throw RemoteConnectorError.sshFailure(
+                "Remote config \(remotePath) is not valid JSON. Ping Island did not change it. Fix the file and try again."
+            )
+        }
+
+        let updatedData = transform(existingData)
+        if HookInstaller.configurationContentsEquivalent(existingData, updatedData) {
+            logger.debug(
+                "Remote config already up to date endpoint=\(endpoint.id.uuidString, privacy: .public) profile=\(profileID, privacy: .public) remotePath=\(remotePath, privacy: .public)"
+            )
+            return
+        }
+
+        logger.debug(
+            "Remote config update endpoint=\(endpoint.id.uuidString, privacy: .public) profile=\(profileID, privacy: .public) remotePath=\(remotePath, privacy: .public) hasExistingConfig=\(exists, privacy: .public) updatedConfigBytes=\(updatedData.count, privacy: .public)"
+        )
+        try await RemoteSSHCommandRunner.replaceRemoteFile(
+            target: endpoint.sshTarget,
+            port: endpoint.sshPort,
+            remotePath: remotePath,
+            contents: updatedData,
+            password: password
+        )
+    }
+
+    /// Shell command that moves a staged file over `destinationPath`.
+    /// It follows a symlinked destination when `readlink -f` is available,
+    /// keeps a one-time `<dest>.ping-island.bak` copy of an existing file, and
+    /// removes the staged file if any step fails.
+    nonisolated static func remoteReplaceFileCommand(stagedPath: String, destinationPath: String) -> String {
+        let backupSuffix = HookInstaller.configurationBackupSuffix
+        return """
+        staged=\(shellQuote(stagedPath))
+        dest=\(shellQuote(destinationPath))
+        if [ -L "$dest" ]; then
+          resolved=$(readlink -f "$dest" 2>/dev/null || true)
+          if [ -n "$resolved" ]; then dest="$resolved"; fi
+        fi
+        if [ -f "$dest" ] && [ ! -e "$dest\(backupSuffix)" ]; then
+          cp -p "$dest" "$dest\(backupSuffix)" || { rm -f "$staged"; exit 1; }
+        fi
+        mv -f "$staged" "$dest" || { rm -f "$staged"; exit 1; }
+        """
+    }
+
+    /// True when an SSH error text means the server rejected the credentials,
+    /// as opposed to a network, host-key, or remote file error.
+    nonisolated static func isAuthenticationFailure(errorDescription: String) -> Bool {
+        let lowercased = errorDescription.lowercased()
+        // sshd: "user@host: Permission denied (publickey,password)." and
+        // "Permission denied, please try again." File errors such as
+        // "cat: /x: Permission denied" do not have the "(" or "," form.
+        return lowercased.contains("permission denied (")
+            || lowercased.contains("permission denied, please try again")
+            || lowercased.contains("too many authentication failures")
     }
 
     private func ensureRemoteAgentRunning(endpointID: UUID, password: String?) async throws {
@@ -1240,14 +1296,20 @@ final class RemoteConnectorManager: ObservableObject {
 
     private func handleConnectionFailure(
         endpointID: UUID,
-        credentialSource: RemoteEndpointCredentialSource
+        credentialSource: RemoteEndpointCredentialSource,
+        errorDescription: String
     ) {
-        if credentialSource != .none {
-            ephemeralPasswords.removeValue(forKey: endpointID)
-        }
+        // Forget a saved password only when the server rejected it. A network
+        // drop, host-key problem, or remote file error must not wipe the
+        // Keychain entry the user saved.
+        if Self.isAuthenticationFailure(errorDescription: errorDescription) {
+            if credentialSource != .none {
+                ephemeralPasswords.removeValue(forKey: endpointID)
+            }
 
-        if credentialSource == .keychain || endpoint(for: endpointID)?.authMode == .passwordSession {
-            credentialStore.deletePassword(for: endpointID)
+            if credentialSource == .keychain || endpoint(for: endpointID)?.authMode == .passwordSession {
+                credentialStore.deletePassword(for: endpointID)
+            }
         }
 
         if var endpoint = endpoint(for: endpointID), endpoint.authMode == .unknown, credentialSource != .none {
@@ -1260,13 +1322,18 @@ final class RemoteConnectorManager: ObservableObject {
 
     private func shouldRequirePasswordAfterConnectionFailure(
         endpointID: UUID,
-        credentialSource: RemoteEndpointCredentialSource
+        credentialSource: RemoteEndpointCredentialSource,
+        errorDescription: String
     ) -> Bool {
-        if credentialSource != .none {
-            return true
+        let isPasswordSession = endpoint(for: endpointID)?.authMode == .passwordSession
+
+        if Self.isAuthenticationFailure(errorDescription: errorDescription) {
+            return credentialSource != .none || isPasswordSession
         }
 
-        return endpoint(for: endpointID)?.authMode == .passwordSession
+        // Not an auth failure: the saved password is kept, so only ask again
+        // when there is no password left to reuse.
+        return isPasswordSession && !hasReusablePassword(for: endpointID)
     }
 
     private func resolvedRemotePath(_ path: String, homeDirectory: String) -> String {
@@ -1770,10 +1837,60 @@ private enum RemoteInboundMessage: Decodable {
     }
 }
 
-private struct SSHExecutionResult {
+nonisolated private struct SSHExecutionResult {
     let stdout: String
     let stderr: String
     let exitCode: Int32
+    /// Raw, untrimmed stdout bytes (used to read remote files exactly).
+    var stdoutData = Data()
+}
+
+/// Collects a child process's output while it runs, so a chatty process
+/// never blocks on a full pipe buffer.
+nonisolated private final class SSHProcessOutputCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stdout = Data()
+    private var stderr = Data()
+    private var finished = false
+    private(set) var timedOut = false
+
+    func appendStdout(_ data: Data) {
+        guard !data.isEmpty else { return }
+        lock.lock()
+        stdout.append(data)
+        lock.unlock()
+    }
+
+    func appendStderr(_ data: Data) {
+        guard !data.isEmpty else { return }
+        lock.lock()
+        stderr.append(data)
+        lock.unlock()
+    }
+
+    /// Returns true for the first caller only.
+    func markFinished() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !finished else { return false }
+        finished = true
+        return true
+    }
+
+    /// Records a timeout unless the process already finished.
+    func markTimedOut() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !finished else { return false }
+        timedOut = true
+        return true
+    }
+
+    func snapshot() -> (stdout: Data, stderr: Data, timedOut: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (stdout, stderr, timedOut)
+    }
 }
 
 private enum RemoteSSHCommandRunner {
@@ -1821,7 +1938,7 @@ private enum RemoteSSHCommandRunner {
             remoteCommand: "cat \(shellQuote(remotePath))",
             acceptNewHostKey: true
         )
-        return Data(result.stdout.utf8)
+        return result.stdoutData
     }
 
     static func remoteFileExists(target: String, port: Int, remotePath: String, password: String?) async throws -> Bool {
@@ -1853,7 +1970,51 @@ private enum RemoteSSHCommandRunner {
         try await copyFile(localURL: tempURL, remoteTarget: target, port: port, remotePath: remotePath, password: password)
     }
 
-    static func copyFile(localURL: URL, remoteTarget: String, port: Int, remotePath: String, password: String?) async throws {
+    /// Replaces a remote file without a window where it is partly written:
+    /// uploads to a staged file in the same directory, then moves it over the
+    /// target. The first replacement keeps a one-time `.ping-island.bak` copy.
+    static func replaceRemoteFile(target: String, port: Int, remotePath: String, contents: Data, password: String?) async throws {
+        let stagedPath = "\(remotePath).ping-island-tmp-\(UUID().uuidString)"
+        do {
+            try await writeRemoteFile(
+                target: target,
+                port: port,
+                remotePath: stagedPath,
+                contents: contents,
+                password: password
+            )
+        } catch {
+            _ = try? await runSSH(
+                target: target,
+                port: port,
+                password: password,
+                remoteCommand: "rm -f \(shellQuote(stagedPath))",
+                acceptNewHostKey: true,
+                allowFailure: true
+            )
+            throw error
+        }
+
+        _ = try await runSSH(
+            target: target,
+            port: port,
+            password: password,
+            remoteCommand: RemoteConnectorManager.remoteReplaceFileCommand(
+                stagedPath: stagedPath,
+                destinationPath: remotePath
+            ),
+            acceptNewHostKey: true
+        )
+    }
+
+    static func copyFile(
+        localURL: URL,
+        remoteTarget: String,
+        port: Int,
+        remotePath: String,
+        password: String?,
+        timeout: TimeInterval = copyTimeout
+    ) async throws {
         logger.notice(
             "SCP copy starting target=\(remoteTarget, privacy: .public) port=\(port, privacy: .public) localPath=\(localURL.path, privacy: .public) remotePath=\(remotePath, privacy: .public) hasPassword=\(password != nil, privacy: .public)"
         )
@@ -1864,7 +2025,7 @@ private enum RemoteSSHCommandRunner {
             remotePath: remotePath,
             password: password
         )
-        let result = try await run(process: process)
+        let result = try await run(process: process, timeout: timeout)
         guard result.exitCode == 0 else {
             throw RemoteConnectorError.sshFailure(result.stderr.isEmpty ? "SCP 复制失败" : result.stderr)
         }
@@ -1879,7 +2040,8 @@ private enum RemoteSSHCommandRunner {
         password: String?,
         remoteCommand: String,
         acceptNewHostKey: Bool,
-        allowFailure: Bool = false
+        allowFailure: Bool = false,
+        timeout: TimeInterval = commandTimeout
     ) async throws -> SSHExecutionResult {
         logger.debug(
             "SSH exec starting target=\(target, privacy: .public) port=\(port, privacy: .public) hasPassword=\(password != nil, privacy: .public) acceptNewHostKey=\(acceptNewHostKey, privacy: .public) allowFailure=\(allowFailure, privacy: .public) command=\(excerpt(remoteCommand), privacy: .public)"
@@ -1891,7 +2053,7 @@ private enum RemoteSSHCommandRunner {
             remoteCommand: remoteCommand,
             acceptNewHostKey: acceptNewHostKey
         )
-        let result = try await run(process: process)
+        let result = try await run(process: process, timeout: timeout)
         if result.exitCode == 0 {
             logger.debug(
                 "SSH exec completed target=\(target, privacy: .public) port=\(port, privacy: .public) exitCode=\(result.exitCode, privacy: .public) stdout=\(excerpt(result.stdout), privacy: .public) stderr=\(excerpt(result.stderr), privacy: .public)"
@@ -1948,7 +2110,16 @@ private enum RemoteSSHCommandRunner {
         return process
     }
 
-    private static func run(process: Process) async throws -> SSHExecutionResult {
+    /// Default limit for one SSH command. ssh has no overall timeout of its
+    /// own, so a hung remote command would otherwise block forever.
+    nonisolated static let commandTimeout: TimeInterval = 60
+    /// Default limit for one scp upload (the bridge binary can be large).
+    nonisolated static let copyTimeout: TimeInterval = 600
+
+    /// Runs `process` and collects its output. Pipes are drained while the
+    /// process runs (a full 64 KB pipe would otherwise block the child and
+    /// never let it exit). The process is terminated after `timeout`.
+    nonisolated private static func run(process: Process, timeout: TimeInterval) async throws -> SSHExecutionResult {
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
         let stdinPipe = Pipe()
@@ -1956,17 +2127,50 @@ private enum RemoteSSHCommandRunner {
         process.standardError = stderrPipe
         process.standardInput = stdinPipe
 
+        let collector = SSHProcessOutputCollector()
+
+        stdoutPipe.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+            } else {
+                collector.appendStdout(data)
+            }
+        }
+        stderrPipe.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+            } else {
+                collector.appendStderr(data)
+            }
+        }
+
         return try await withCheckedThrowingContinuation { continuation in
             process.terminationHandler = { process in
-                let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-                let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-                let stdout = String(data: stdoutData, encoding: .utf8) ?? ""
-                let stderr = String(data: stderrData, encoding: .utf8) ?? ""
+                stdoutPipe.fileHandleForReading.readabilityHandler = nil
+                stderrPipe.fileHandleForReading.readabilityHandler = nil
+                collector.appendStdout(stdoutPipe.fileHandleForReading.readDataToEndOfFile())
+                collector.appendStderr(stderrPipe.fileHandleForReading.readDataToEndOfFile())
+
+                guard collector.markFinished() else { return }
+                let output = collector.snapshot()
+                let stdout = String(data: output.stdout, encoding: .utf8) ?? ""
+                var stderr = String(data: output.stderr, encoding: .utf8) ?? ""
+                var exitCode = process.terminationStatus
+                if output.timedOut {
+                    let note = "SSH command timed out after \(Int(timeout.rounded()))s"
+                    stderr = stderr.isEmpty ? note : "\(note)\n\(stderr)"
+                    if exitCode == 0 {
+                        exitCode = -1
+                    }
+                }
                 continuation.resume(
                     returning: SSHExecutionResult(
                         stdout: stdout.trimmingCharacters(in: .whitespacesAndNewlines),
                         stderr: stderr.trimmingCharacters(in: .whitespacesAndNewlines),
-                        exitCode: process.terminationStatus
+                        exitCode: exitCode,
+                        stdoutData: output.stdout
                     )
                 )
             }
@@ -1975,7 +2179,28 @@ private enum RemoteSSHCommandRunner {
                 try process.run()
                 try? stdinPipe.fileHandleForWriting.close()
             } catch {
-                continuation.resume(throwing: error)
+                stdoutPipe.fileHandleForReading.readabilityHandler = nil
+                stderrPipe.fileHandleForReading.readabilityHandler = nil
+                if collector.markFinished() {
+                    continuation.resume(throwing: error)
+                }
+                return
+            }
+
+            if timeout > 0 {
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) {
+                    guard process.isRunning, collector.markTimedOut() else { return }
+                    Logger(subsystem: "com.wudanwu.pingisland", category: "RemoteSSH").error(
+                        "SSH process timed out after \(Int(timeout.rounded()), privacy: .public)s; terminating pid=\(process.processIdentifier, privacy: .public)"
+                    )
+                    process.terminate()
+                    // ssh normally exits on SIGTERM; force it if it does not.
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) {
+                        if process.isRunning {
+                            kill(process.processIdentifier, SIGKILL)
+                        }
+                    }
+                }
             }
         }
     }

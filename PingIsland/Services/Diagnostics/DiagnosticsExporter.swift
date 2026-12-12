@@ -208,6 +208,8 @@ actor DiagnosticsExporter {
         var warnings: [String] = []
 
         try fileManager.createDirectory(at: exportRoot, withIntermediateDirectories: true)
+        // Remove the staging copy on every exit path, including a failed zip.
+        defer { try? fileManager.removeItem(at: tempRoot) }
 
         do {
             try await writeMetadata(to: exportRoot.appendingPathComponent("metadata.json"))
@@ -221,21 +223,29 @@ actor DiagnosticsExporter {
             warnings.append("Failed to export live state snapshots: \(error.localizedDescription)")
         }
 
-        let copiedFiles: [(source: URL, relativePath: String)] = [
-            (SessionAssociationStore.diagnosticsFileURL, "state/session-associations.json"),
-            (FocusDiagnosticsStore.diagnosticsFileURL, "logs/focus-debug.log"),
-            (fileManager.homeDirectoryForCurrentUser.appendingPathComponent(".claude/settings.json"), "configs/claude-settings.json"),
-            (fileManager.homeDirectoryForCurrentUser.appendingPathComponent(".codebuddy/settings.json"), "configs/codebuddy-settings.json"),
-            (fileManager.homeDirectoryForCurrentUser.appendingPathComponent(".qoder/settings.json"), "configs/qoder-settings.json"),
-            (fileManager.homeDirectoryForCurrentUser.appendingPathComponent(".qoderwork/settings.json"), "configs/qoderwork-settings.json"),
-            (fileManager.homeDirectoryForCurrentUser.appendingPathComponent(".codex/hooks.json"), "configs/codex-hooks.json"),
-            (fileManager.homeDirectoryForCurrentUser.appendingPathComponent(".codex/config.toml"), "configs/codex-config.toml"),
-            (fileManager.homeDirectoryForCurrentUser.appendingPathComponent(".codex/session_index.jsonl"), "configs/codex-session-index.jsonl"),
+        // Client settings often hold API keys in `env` blocks and MCP tokens in
+        // headers or args. Those files are redacted before they are written.
+        let home = fileManager.homeDirectoryForCurrentUser
+        let copiedFiles: [(source: URL, relativePath: String, redaction: DiagnosticsRedactor.Format?)] = [
+            (SessionAssociationStore.diagnosticsFileURL, "state/session-associations.json", nil),
+            (FocusDiagnosticsStore.diagnosticsFileURL, "logs/focus-debug.log", nil),
+            (home.appendingPathComponent(".claude/settings.json"), "configs/claude-settings.json", .json),
+            (home.appendingPathComponent(".codebuddy/settings.json"), "configs/codebuddy-settings.json", .json),
+            (home.appendingPathComponent(".qoder/settings.json"), "configs/qoder-settings.json", .json),
+            (home.appendingPathComponent(".qoderwork/settings.json"), "configs/qoderwork-settings.json", .json),
+            (home.appendingPathComponent(".codex/hooks.json"), "configs/codex-hooks.json", .json),
+            (home.appendingPathComponent(".codex/config.toml"), "configs/codex-config.toml", .toml),
+            (home.appendingPathComponent(".codex/session_index.jsonl"), "configs/codex-session-index.jsonl", nil),
         ]
 
         for item in copiedFiles {
             do {
-                try copyItemIfPresent(from: item.source, toRelativePath: item.relativePath, under: exportRoot)
+                try copyItemIfPresent(
+                    from: item.source,
+                    toRelativePath: item.relativePath,
+                    under: exportRoot,
+                    redaction: item.redaction
+                )
             } catch {
                 warnings.append("Failed to copy \(item.source.lastPathComponent): \(error.localizedDescription)")
             }
@@ -313,11 +323,15 @@ actor DiagnosticsExporter {
             throw error
         }
 
-        try? fileManager.removeItem(at: tempRoot)
         return DiagnosticsExportResult(archiveURL: archiveURL, warnings: warnings)
     }
 
-    private func copyItemIfPresent(from sourceURL: URL, toRelativePath relativePath: String, under rootURL: URL) throws {
+    private func copyItemIfPresent(
+        from sourceURL: URL,
+        toRelativePath relativePath: String,
+        under rootURL: URL,
+        redaction: DiagnosticsRedactor.Format? = nil
+    ) throws {
         guard fileManager.fileExists(atPath: sourceURL.path) else { return }
 
         let destinationURL = rootURL.appendingPathComponent(relativePath)
@@ -327,7 +341,13 @@ actor DiagnosticsExporter {
             try fileManager.removeItem(at: destinationURL)
         }
 
-        try fileManager.copyItem(at: sourceURL, to: destinationURL)
+        if let redaction {
+            let data = try Data(contentsOf: sourceURL)
+            try DiagnosticsRedactor.redact(data, format: redaction)
+                .write(to: destinationURL, options: .atomic)
+        } else {
+            try fileManager.copyItem(at: sourceURL, to: destinationURL)
+        }
     }
 
     private func copyDirectoryContentsIfPresent(from sourceURL: URL, toRelativeDirectory relativePath: String, under rootURL: URL) throws {
@@ -509,5 +529,167 @@ actor DiagnosticsExporter {
         formatter.timeZone = .current
         formatter.dateFormat = "yyyyMMdd-HHmmss"
         return formatter.string(from: Date())
+    }
+}
+
+/// Removes secrets from client config files before they go into a diagnostics
+/// archive. Structure and hook settings stay readable; values that may hold
+/// credentials become `<redacted>`.
+enum DiagnosticsRedactor {
+    enum Format: Sendable {
+        case json
+        case toml
+    }
+
+    nonisolated static let placeholder = "<redacted>"
+
+    nonisolated static func redact(_ data: Data, format: Format) -> Data {
+        switch format {
+        case .json:
+            return redactJSON(data)
+        case .toml:
+            return Data(redactTOML(String(decoding: data, as: UTF8.self)).utf8)
+        }
+    }
+
+    // MARK: Key and value classification
+
+    /// True when a key name suggests the value is a credential.
+    nonisolated static func isSensitiveKey(_ key: String) -> Bool {
+        let normalized = key.lowercased()
+            .replacingOccurrences(of: "-", with: "_")
+        let compact = normalized.replacingOccurrences(of: "_", with: "")
+        let markers = [
+            "token", "secret", "password", "passwd", "passphrase",
+            "authorization", "credential", "cookie", "bearer",
+            "apikey", "privatekey", "accesskey", "clientsecret", "sessionkey",
+        ]
+        if markers.contains(where: { compact.contains($0) }) {
+            return true
+        }
+        // `key` alone, or as a word (`api_key`, `x-key`), but not `keybindings`.
+        let words = normalized.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+        return words.contains { $0 == "key" || $0 == "auth" || $0 == "pat" }
+    }
+
+    /// Keys whose whole subtree is environment or header material.
+    nonisolated static func isSecretContainerKey(_ key: String) -> Bool {
+        let normalized = key.lowercased()
+        return normalized == "env"
+            || normalized == "environment"
+            || normalized == "headers"
+            || normalized == "http_headers"
+            || normalized == "env_http_headers"
+    }
+
+    private nonisolated static let secretValuePatterns: [NSRegularExpression] = [
+        // Well-known token prefixes.
+        #"(?i)\b(sk-[a-z0-9_\-]{8,}|sk-ant-[a-z0-9_\-]{8,}|gh[pousr]_[a-z0-9]{16,}|github_pat_[a-z0-9_]{16,}|xox[abprs]-[a-z0-9\-]{8,}|AKIA[0-9A-Z]{16}|AIza[0-9a-z_\-]{20,})"#,
+        // `Bearer <token>` / `Basic <token>`.
+        #"(?i)\b(bearer|basic)\s+[a-z0-9._~+/=\-]{8,}"#,
+        // `--api-key=xyz`, `token=xyz`, `PASSWORD: xyz` inside a command or arg.
+        #"(?i)([a-z_\-]*(token|secret|password|passwd|api[_\-]?key|auth)[a-z_\-]*["']?\s*[=:]\s*["']?)[^\s"',&]+"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+
+    /// Masks secret-looking fragments inside a free-form string.
+    nonisolated static func redactSecretsInString(_ value: String) -> String {
+        var result = value
+        for (index, pattern) in secretValuePatterns.enumerated() {
+            let range = NSRange(result.startIndex..., in: result)
+            // The third pattern keeps its `name=` prefix (capture group 1).
+            let template = index == 2 ? "$1" + placeholder : placeholder
+            result = pattern.stringByReplacingMatches(in: result, range: range, withTemplate: template)
+        }
+        return result
+    }
+
+    // MARK: JSON
+
+    nonisolated static func redactJSON(_ data: Data) -> Data {
+        guard let object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
+            // Not valid JSON: fall back to the line-based scrubber.
+            return Data(redactTOML(String(decoding: data, as: UTF8.self)).utf8)
+        }
+        let redacted = redactJSONValue(object, forceRedact: false)
+        return (try? JSONSerialization.data(
+            withJSONObject: redacted,
+            options: [.prettyPrinted, .sortedKeys, .fragmentsAllowed]
+        )) ?? Data()
+    }
+
+    nonisolated static func redactJSONValue(_ value: Any, forceRedact: Bool) -> Any {
+        switch value {
+        case let dictionary as [String: Any]:
+            var result: [String: Any] = [:]
+            for (key, child) in dictionary {
+                let force = forceRedact || isSecretContainerKey(key)
+                if !(child is [String: Any]) && !(child is [Any]) && (force || isSensitiveKey(key)) {
+                    result[key] = child is NSNull ? child : placeholder
+                } else {
+                    result[key] = redactJSONValue(child, forceRedact: force || isSensitiveKey(key))
+                }
+            }
+            return result
+        case let array as [Any]:
+            return array.map { redactJSONValue($0, forceRedact: forceRedact) }
+        case let string as String:
+            return forceRedact ? placeholder : redactSecretsInString(string)
+        case is NSNull:
+            return value
+        default:
+            return forceRedact ? placeholder : value
+        }
+    }
+
+    // MARK: TOML (and other `key = value` text)
+
+    nonisolated static func redactTOML(_ text: String) -> String {
+        var inSecretTable = false
+        var lines: [String] = []
+
+        for rawLine in text.components(separatedBy: "\n") {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+
+            if trimmed.hasPrefix("[") {
+                // Table header such as `[mcp_servers.github.env]`.
+                let name = trimmed
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
+                let segments = name.split(separator: ".").map {
+                    String($0).trimmingCharacters(in: CharacterSet(charactersIn: "\"' "))
+                }
+                inSecretTable = segments.contains(where: isSecretContainerKey)
+                    || segments.contains(where: isSensitiveKey)
+                lines.append(rawLine)
+                continue
+            }
+
+            guard !trimmed.hasPrefix("#"),
+                  let equals = rawLine.firstIndex(of: "=") else {
+                lines.append(inSecretTable && !trimmed.isEmpty && !trimmed.hasPrefix("#")
+                    ? placeholder
+                    : redactSecretsInString(rawLine))
+                continue
+            }
+
+            let keyPart = String(rawLine[..<equals])
+            let key = keyPart
+                .trimmingCharacters(in: .whitespaces)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            let keySegments = key.split(separator: ".").map {
+                String($0).trimmingCharacters(in: CharacterSet(charactersIn: "\"' "))
+            }
+            let redactWholeValue = inSecretTable
+                || keySegments.contains(where: isSecretContainerKey)
+                || keySegments.contains(where: isSensitiveKey)
+
+            if redactWholeValue {
+                lines.append("\(keyPart)= \"\(placeholder)\"")
+            } else {
+                let valuePart = String(rawLine[rawLine.index(after: equals)...])
+                lines.append(keyPart + "=" + redactSecretsInString(valuePart))
+            }
+        }
+
+        return lines.joined(separator: "\n")
     }
 }

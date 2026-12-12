@@ -45,7 +45,18 @@ actor CodexAppServerMonitor {
     private var websocket: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var requestSequence = 0
-    private var pendingResponses: [String: CheckedContinuation<[String: Any], Error>] = [:]
+    private struct PendingResponse {
+        let connectionGeneration: Int
+        let continuation: CheckedContinuation<[String: Any], Error>
+    }
+
+    /// Default time a JSON-RPC request waits for the app-server reply before it fails.
+    static let defaultRequestTimeout: Duration = .seconds(15)
+
+    private var pendingResponses: [String: PendingResponse] = [:]
+    /// Bumped on every new websocket so a closing receive loop only fails the
+    /// requests that were sent on its own connection.
+    private var connectionGeneration = 0
     private var pendingRequestsByThread: [String: PendingRequest] = [:]
     private var resolvedClientBundleIdentifier: String?
     private var resolvedClientName: String?
@@ -73,8 +84,10 @@ actor CodexAppServerMonitor {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = ["app-server", "--listen", "ws://127.0.0.1:\(port)"]
-        process.standardOutput = Pipe()
-        process.standardError = Pipe()
+        // Nobody reads the child's output. An undrained Pipe blocks the
+        // app-server once the pipe buffer fills, so discard it.
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
 
         do {
             try process.run()
@@ -103,10 +116,11 @@ actor CodexAppServerMonitor {
         pendingRequestsByThread.removeAll()
         lastThreadDiagnostics.removeAll()
 
-        for (_, continuation) in pendingResponses {
-            continuation.resume(throwing: CancellationError())
-        }
+        let pending = pendingResponses
         pendingResponses.removeAll()
+        for (_, entry) in pending {
+            entry.continuation.resume(throwing: CancellationError())
+        }
     }
 
     func approve(threadId: String, forSession: Bool) async {
@@ -237,9 +251,11 @@ actor CodexAppServerMonitor {
         let websocket = URLSession.shared.webSocketTask(with: url)
         websocket.resume()
         self.websocket = websocket
+        connectionGeneration += 1
+        let generation = connectionGeneration
 
         receiveTask = Task { [weak self] in
-            await self?.receiveLoop()
+            await self?.receiveLoop(websocket: websocket, generation: generation)
         }
 
         do {
@@ -274,26 +290,49 @@ actor CodexAppServerMonitor {
             receiveTask?.cancel()
             receiveTask = nil
             websocket.cancel(with: .goingAway, reason: nil)
-            self.websocket = nil
+            if self.websocket === websocket {
+                self.websocket = nil
+            }
+            failPendingResponses(generation: generation, error: error)
             return false
         }
     }
 
-    private func receiveLoop() async {
+    /// Reads messages from one websocket until it closes.
+    ///
+    /// Rule: nothing awaited from here (directly or via `handle`) may wait for
+    /// a reply from the app-server. Only this loop delivers replies, so such an
+    /// await deadlocks the loop and stops every Codex notification. Spawn a
+    /// separate `Task` for follow-up requests (see `item/autoApprovalReview/completed`).
+    private func receiveLoop(websocket: URLSessionWebSocketTask, generation: Int) async {
+        var closeError: Error = CancellationError()
         while !Task.isCancelled {
-            guard let websocket else { return }
+            guard self.websocket === websocket else { break }
 
             do {
                 let message = try await websocket.receive()
                 await handle(message)
             } catch {
                 logger.debug("Codex websocket closed: \(error.localizedDescription, privacy: .public)")
+                closeError = error
                 break
             }
         }
 
-        websocket?.cancel(with: .goingAway, reason: nil)
-        websocket = nil
+        websocket.cancel(with: .goingAway, reason: nil)
+        if self.websocket === websocket {
+            self.websocket = nil
+        }
+        failPendingResponses(generation: generation, error: closeError)
+    }
+
+    private func failPendingResponses(generation: Int, error: Error) {
+        let ids = pendingResponses.compactMap { id, entry in
+            entry.connectionGeneration == generation ? id : nil
+        }
+        for id in ids {
+            pendingResponses.removeValue(forKey: id)?.continuation.resume(throwing: error)
+        }
     }
 
     private func handle(_ message: URLSessionWebSocketTask.Message) async {
@@ -327,7 +366,7 @@ actor CodexAppServerMonitor {
         guard let idValue = json["id"] else { return }
         let id = stringify(idValue)
 
-        if let continuation = pendingResponses.removeValue(forKey: id) {
+        if let continuation = pendingResponses.removeValue(forKey: id)?.continuation {
             if let result = json["result"] as? [String: Any] {
                 continuation.resume(returning: result)
             } else if json["result"] is NSNull {
@@ -394,7 +433,11 @@ actor CodexAppServerMonitor {
         case "item/autoApprovalReview/completed":
             guard let threadId = params["threadId"] as? String else { return }
             await SessionStore.shared.resolveCodexIntervention(sessionId: threadId, nextPhase: .processing)
-            _ = try? await readThread(threadId: threadId, includeTurns: true)
+            // Do not await the request here: the reply can only arrive through
+            // the receive loop that is running this handler.
+            Task {
+                _ = try? await self.readThread(threadId: threadId, includeTurns: true)
+            }
 
         case "thread/started":
             if let thread = params["thread"] as? [String: Any] {
@@ -588,7 +631,11 @@ actor CodexAppServerMonitor {
         }
     }
 
-    private func sendRequest(method: String, params: [String: Any]) async throws -> [String: Any] {
+    private func sendRequest(
+        method: String,
+        params: [String: Any],
+        timeout: Duration = CodexAppServerMonitor.defaultRequestTimeout
+    ) async throws -> [String: Any] {
         guard let websocket else {
             throw NSError(domain: "CodexAppServer", code: 2, userInfo: [
                 NSLocalizedDescriptionKey: "Websocket not connected"
@@ -605,19 +652,34 @@ actor CodexAppServerMonitor {
         ]
 
         let message = try Self.webSocketTextMessage(from: payload)
+        let generation = connectionGeneration
 
         return try await withCheckedThrowingContinuation { continuation in
-            pendingResponses[id] = continuation
+            pendingResponses[id] = PendingResponse(
+                connectionGeneration: generation,
+                continuation: continuation
+            )
             Task {
                 do {
                     try await websocket.send(.string(message))
                 } catch {
-                    if let continuation = pendingResponses.removeValue(forKey: id) {
-                        continuation.resume(throwing: error)
-                    }
+                    self.failPendingResponse(id: id, error: error)
                 }
             }
+            Task {
+                try? await Task.sleep(for: timeout)
+                self.failPendingResponse(
+                    id: id,
+                    error: NSError(domain: "CodexAppServer", code: 4, userInfo: [
+                        NSLocalizedDescriptionKey: "Codex app-server request \(method) timed out"
+                    ])
+                )
+            }
         }
+    }
+
+    private func failPendingResponse(id: String, error: Error) {
+        pendingResponses.removeValue(forKey: id)?.continuation.resume(throwing: error)
     }
 
     private func sendResponse(id: String, result: [String: Any]) async {

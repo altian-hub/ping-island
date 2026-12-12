@@ -92,6 +92,8 @@ class WindowManager {
         guard miniPromptController != nil else { return }
         miniPromptController?.dismiss()
         miniPromptController = nil
+        // Releases only this surface's monitor. Global hook ingestion keeps running,
+        // so permission prompts held on the hook socket survive the mode switch.
         miniPromptSessionMonitor?.stopMonitoring()
         miniPromptSessionMonitor = nil
     }
@@ -180,6 +182,7 @@ class WindowManager {
         // before the hosting view is deallocated.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
             self?.floatingPetController = nil
+            // Surface-local release only; global hook ingestion keeps running.
             self?.floatingPetSessionMonitor?.stopMonitoring()
             self?.floatingPetSessionMonitor = nil
             self?.floatingPetViewModel = nil

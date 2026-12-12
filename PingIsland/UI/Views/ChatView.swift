@@ -442,9 +442,10 @@ struct ChatView: View {
 
     // MARK: - Input Bar
 
-    /// Can send messages only if session is in tmux
+    /// Can send messages only to a live session that runs in tmux.
+    /// See `ChatMessageDelivery.canSend(to:)`.
     private var canSendMessages: Bool {
-        session.isInTmux && session.tty != nil
+        ChatMessageDelivery.canSend(to: session)
     }
 
     private var inputBar: some View {
@@ -497,13 +498,16 @@ struct ChatView: View {
     // MARK: - Approval Bar
 
     private func approvalBar(tool: String) -> some View {
-        ChatApprovalBar(
+        // Capture the permission this bar renders, so a click answers exactly it
+        // even if a newer permission replaces it before the click is handled.
+        let renderedToolUseId = session.activePermission?.toolUseId
+        return ChatApprovalBar(
             tool: tool,
             toolInput: session.pendingToolInput,
             sessionAction: session.scopedApprovalAction,
-            onApprove: { approvePermission() },
-            onApproveForSession: { approvePermissionForSession() },
-            onDeny: { denyPermission() }
+            onApprove: { approvePermission(toolUseId: renderedToolUseId) },
+            onApproveForSession: { approvePermissionForSession(toolUseId: renderedToolUseId) },
+            onDeny: { denyPermission(toolUseId: renderedToolUseId) }
         )
     }
 
@@ -687,71 +691,177 @@ struct ChatView: View {
         }
     }
 
-    private func approvePermission() {
-        sessionMonitor.approvePermission(sessionId: sessionId)
+    private func approvePermission(toolUseId: String?) {
+        sessionMonitor.approvePermission(sessionId: sessionId, toolUseId: toolUseId)
     }
 
-    private func approvePermissionForSession() {
-        sessionMonitor.approvePermission(sessionId: sessionId, forSession: true)
+    private func approvePermissionForSession(toolUseId: String?) {
+        sessionMonitor.approvePermission(sessionId: sessionId, toolUseId: toolUseId, forSession: true)
     }
 
-    private func denyPermission() {
-        sessionMonitor.denyPermission(sessionId: sessionId, reason: nil)
+    private func denyPermission(toolUseId: String?) {
+        sessionMonitor.denyPermission(sessionId: sessionId, toolUseId: toolUseId, reason: nil)
     }
 
     private func sendMessage() {
         let text = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
 
+        let draft = inputText
         inputText = ""
 
         // Resume autoscroll when user sends a message
         resumeAutoscroll()
         shouldScrollToBottom = true
 
+        // Use the freshest known session state, not the copy seeded when the view opened.
+        let target = sessionMonitor.instances.first(where: { $0.sessionId == sessionId }) ?? session
+
         // Don't add to history here - it will be synced from JSONL when UserPromptSubmit event fires
-        Task {
-            await sendToSession(text)
-        }
-    }
-
-    private func sendToSession(_ text: String) async {
-        guard session.isInTmux else { return }
-        guard let tty = session.tty else { return }
-
-        if let target = await findTmuxTarget(tty: tty) {
-            _ = await ToolApprovalHandler.shared.sendMessage(text, to: target)
-        }
-    }
-
-    private func findTmuxTarget(tty: String) async -> TmuxTarget? {
-        guard let tmuxPath = await TmuxPathFinder.shared.getTmuxPath() else {
-            return nil
-        }
-
-        do {
-            let output = try await ProcessExecutor.shared.run(
-                tmuxPath,
-                arguments: ["list-panes", "-a", "-F", "#{session_name}:#{window_index}.#{pane_index} #{pane_tty}"]
-            )
-
-            let lines = output.components(separatedBy: "\n")
-            for line in lines {
-                let parts = line.components(separatedBy: " ")
-                guard parts.count >= 2 else { continue }
-
-                let target = parts[0]
-                let paneTty = parts[1].replacingOccurrences(of: "/dev/", with: "")
-
-                if paneTty == tty {
-                    return TmuxTarget(from: target)
-                }
+        Task { @MainActor in
+            let sent = await ChatMessageDelivery.send(text, to: target)
+            // Restore the draft when nothing was sent, unless the user already typed again.
+            if !sent && inputText.isEmpty {
+                inputText = draft
             }
-        } catch {
-            return nil
+        }
+    }
+}
+
+// MARK: - Chat Message Delivery
+
+/// Sends chat input into the tmux pane that hosts a Claude session.
+///
+/// Text typed here goes to the pane as keystrokes. If the pane no longer runs
+/// Claude (the session ended and a shell owns the pane again), the text would
+/// run as a shell command. So delivery is refused unless the session is live and
+/// the pane's foreground process is verifiably Claude.
+enum ChatMessageDelivery {
+    /// Whether the chat input should be offered for this session.
+    ///
+    /// Real Claude hook envelopes carry no pid, so `isInTmux` stays false for them.
+    /// A non-empty `clientInfo.tmuxPaneIdentifier` also counts as "in tmux".
+    nonisolated static func canSend(to session: SessionState) -> Bool {
+        guard session.phase != .ended else { return false }
+        if let pane = paneIdentifier(for: session) {
+            return !pane.isEmpty
+        }
+        return session.isInTmux && session.tty?.isEmpty == false
+    }
+
+    nonisolated static func paneIdentifier(for session: SessionState) -> String? {
+        guard let pane = session.clientInfo.tmuxPaneIdentifier?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !pane.isEmpty
+        else { return nil }
+        return pane
+    }
+
+    /// Finds the pane id whose tty matches `tty` in the output of
+    /// `tmux list-panes -a -F "#{pane_id}<TAB>#{pane_tty}"`.
+    /// A tab separator keeps session names with spaces intact.
+    nonisolated static func paneId(inListPanesOutput output: String, matchingTTY tty: String) -> String? {
+        let wanted = normalizedTTY(tty)
+        guard !wanted.isEmpty else { return nil }
+        for line in output.split(whereSeparator: \.isNewline) {
+            let parts = line.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2 else { continue }
+            let paneId = String(parts[0]).trimmingCharacters(in: .whitespaces)
+            guard !paneId.isEmpty else { continue }
+            if normalizedTTY(String(parts[1])) == wanted {
+                return paneId
+            }
+        }
+        return nil
+    }
+
+    /// True when `ps -t <tty> -o stat=,comm=` output lists a foreground process
+    /// (`+` in its stat) whose command basename is `claude`.
+    ///
+    /// `comm` (argv[0]) is used on purpose: the native Claude binary lives at
+    /// `.../claude/versions/<version>`, so its kernel name (and tmux's
+    /// `pane_current_command`) is the version string, while argv[0] is `claude`.
+    nonisolated static func hasForegroundClaude(inPSOutput output: String) -> Bool {
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard let space = line.firstIndex(where: { $0 == " " || $0 == "\t" }) else { continue }
+            let stat = line[..<space]
+            let command = line[space...].trimmingCharacters(in: .whitespaces)
+            guard stat.contains("+") else { continue }
+            if isClaudeCommandName(command) {
+                return true
+            }
+        }
+        return false
+    }
+
+    nonisolated static func isClaudeCommandName(_ command: String) -> Bool {
+        let trimmed = command.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return false }
+        let basename = (trimmed as NSString).lastPathComponent
+        return basename == "claude"
+    }
+
+    nonisolated static func normalizedTTY(_ tty: String) -> String {
+        let trimmed = tty.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("/dev/") {
+            return String(trimmed.dropFirst("/dev/".count))
+        }
+        return trimmed
+    }
+
+    /// Sends `text` + Enter to the session's pane. Returns false (and sends
+    /// nothing) when the session is not live or the pane is not running Claude.
+    static func send(_ text: String, to session: SessionState) async -> Bool {
+        guard canSend(to: session) else { return false }
+        guard let tmuxPath = await TmuxPathFinder.shared.getTmuxPath() else { return false }
+
+        let paneTarget: String
+        if let pane = paneIdentifier(for: session) {
+            paneTarget = pane
+        } else if let tty = session.tty,
+                  let output = try? await ProcessExecutor.shared.run(
+                    tmuxPath,
+                    arguments: ["list-panes", "-a", "-F", "#{pane_id}\t#{pane_tty}"]
+                  ),
+                  let pane = paneId(inListPanesOutput: output, matchingTTY: tty) {
+            paneTarget = pane
+        } else {
+            return false
         }
 
-        return nil
+        guard await paneRunsClaude(paneTarget, tmuxPath: tmuxPath) else { return false }
+
+        return await ToolApprovalHandler.shared.sendMessage(text, toTargetString: paneTarget)
+    }
+
+    /// Verifies the pane's foreground process is Claude right before typing into it.
+    private static func paneRunsClaude(_ paneTarget: String, tmuxPath: String) async -> Bool {
+        guard let output = try? await ProcessExecutor.shared.run(
+            tmuxPath,
+            arguments: ["display-message", "-p", "-t", paneTarget, "#{pane_tty}\t#{pane_current_command}"]
+        ) else {
+            return false
+        }
+
+        let line = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = line.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
+        let paneTTY = parts.first.map { normalizedTTY(String($0)) } ?? ""
+        let currentCommand = parts.count > 1 ? String(parts[1]) : ""
+
+        if isClaudeCommandName(currentCommand) {
+            return true
+        }
+
+        guard !paneTTY.isEmpty,
+              let psOutput = try? await ProcessExecutor.shared.run(
+                "/bin/ps",
+                arguments: ["-t", paneTTY, "-o", "stat=,comm="]
+              )
+        else {
+            return false
+        }
+        return hasForegroundClaude(inPSOutput: psOutput)
     }
 }
 

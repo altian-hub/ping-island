@@ -48,17 +48,33 @@ actor ToolApprovalHandler {
         await sendKeys(to: target, keys: message, pressEnter: true)
     }
 
+    /// Send a message to a raw tmux target string, such as a pane id ("%3").
+    func sendMessage(_ message: String, toTargetString targetString: String) async -> Bool {
+        await sendKeys(toTargetString: targetString, keys: message, pressEnter: true)
+    }
+
+    /// Arguments for typing `keys` literally into `target`.
+    ///
+    /// `--` ends option parsing, so text that starts with `-` (for example
+    /// "-h" or "--help") is typed as text instead of being parsed as tmux flags.
+    nonisolated static func literalSendKeysArguments(target: String, keys: String) -> [String] {
+        ["send-keys", "-t", target, "-l", "--", keys]
+    }
+
     // MARK: - Private Methods
 
     private func sendKeys(to target: TmuxTarget, keys: String, pressEnter: Bool) async -> Bool {
+        await sendKeys(toTargetString: target.targetString, keys: keys, pressEnter: pressEnter)
+    }
+
+    private func sendKeys(toTargetString targetStr: String, keys: String, pressEnter: Bool) async -> Bool {
         guard let tmuxPath = await TmuxPathFinder.shared.getTmuxPath() else {
             return false
         }
 
         // tmux send-keys needs literal text and Enter as separate arguments
         // Use -l flag to send keys literally (prevents interpreting special chars)
-        let targetStr = target.targetString
-        let textArgs = ["send-keys", "-t", targetStr, "-l", keys]
+        let textArgs = Self.literalSendKeysArguments(target: targetStr, keys: keys)
 
         do {
             Self.logger.debug("Sending text to \(targetStr, privacy: .public)")

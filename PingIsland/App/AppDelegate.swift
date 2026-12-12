@@ -28,6 +28,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             _ = windowManager?.setupNotchWindow()
         }
 
+        if !launchConfiguration.isRunningTests {
+            BangCommandRunner.shared.start()
+        }
+
         if launchConfiguration.shouldObserveScreens {
             screenObserver = ScreenObserver { [weak self] in
                 self?.handleScreenChange()

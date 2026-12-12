@@ -832,6 +832,25 @@ private struct SettingsPanelContentView: View {
                 )
                 SettingsLineDivider()
 
+                SettingsToggleLine(
+                    title: "自动执行 ! 命令",
+                    subtitle: "Claude Code 回复以 `! 命令` 结尾时，倒计时结束后自动输入并执行；倒计时期间可取消",
+                    isOn: $settings.autoRunBangCommands
+                )
+                SettingsLineDivider()
+
+                if settings.autoRunBangCommands {
+                    SettingsSliderLine(
+                        title: "! 命令执行延迟",
+                        subtitle: "检测到命令后等待多久再自动执行，留出时间检查命令",
+                        value: $settings.autoRunBangCommandDelay,
+                        range: 5...120,
+                        step: 5,
+                        format: { "\(Int($0)) s" }
+                    )
+                    SettingsLineDivider()
+                }
+
                 SettingsActionLine(
                     title: "查看自动允许记录",
                     subtitle: "在 Finder 中显示 auto-approvals.jsonl，每条自动允许的权限请求都会记录在这里"

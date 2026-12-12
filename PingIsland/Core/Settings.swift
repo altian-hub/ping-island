@@ -314,6 +314,8 @@ final class AppSettingsStore: ObservableObject {
         static let surfaceMode = IslandSurfaceMode.defaultsKey
         static let floatingPetAnchor = "floatingPetAnchor"
         static let autoApproveAllClaudePermissions = AppSettings.autoApproveAllClaudePermissionsKey
+        static let autoRunBangCommands = "autoRunBangCommands"
+        static let autoRunBangCommandDelay = "autoRunBangCommandDelay"
     }
 
     // MARK: - Published Settings
@@ -487,6 +489,23 @@ final class AppSettingsStore: ObservableObject {
         didSet {
             guard !isBootstrapping else { return }
             defaults.set(autoApproveAllClaudePermissions, forKey: Keys.autoApproveAllClaudePermissions)
+        }
+    }
+
+    /// Type a `! <cmd>` that ends a Claude Code reply into that session's prompt
+    /// after a countdown. See `BangCommandRunner`.
+    @Published var autoRunBangCommands: Bool {
+        didSet {
+            guard !isBootstrapping else { return }
+            defaults.set(autoRunBangCommands, forKey: Keys.autoRunBangCommands)
+        }
+    }
+
+    /// Seconds the countdown runs before a detected `! <cmd>` is typed.
+    @Published var autoRunBangCommandDelay: Double {
+        didSet {
+            guard !isBootstrapping else { return }
+            defaults.set(autoRunBangCommandDelay, forKey: Keys.autoRunBangCommandDelay)
         }
     }
 
@@ -749,6 +768,10 @@ final class AppSettingsStore: ObservableObject {
         _autoCollapseOnLeave = Published(initialValue: defaults.object(forKey: Keys.autoCollapseOnLeave) as? Bool ?? true)
         _smartSuppression = Published(initialValue: defaults.object(forKey: Keys.smartSuppression) as? Bool ?? true)
         _autoApproveAllClaudePermissions = Published(initialValue: defaults.bool(forKey: Keys.autoApproveAllClaudePermissions))
+        _autoRunBangCommands = Published(initialValue: defaults.object(forKey: Keys.autoRunBangCommands) as? Bool ?? true)
+        _autoRunBangCommandDelay = Published(
+            initialValue: min(max(defaults.object(forKey: Keys.autoRunBangCommandDelay) as? Double ?? 30, 5), 120)
+        )
         _autoOpenCompletionPanel = Published(initialValue: defaults.object(forKey: Keys.autoOpenCompletionPanel) as? Bool ?? true)
         _showAgentDetail = Published(initialValue: defaults.object(forKey: Keys.showAgentDetail) as? Bool ?? true)
         subagentVisibilityModeStorage = SubagentVisibilityMode(

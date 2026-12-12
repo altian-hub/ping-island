@@ -357,3 +357,15 @@
 "退出迷你模式" = "Exit mini mode";
 "设置" = "Settings…";
 "退出" = "Quit";
+"自动执行 ! 命令" = "Auto-run ! commands";
+"Claude Code 回复以 `! 命令` 结尾时，倒计时结束后自动输入并执行；倒计时期间可取消" = "When a Claude Code reply ends with a `! command`, type and run it in that session after a countdown. You can cancel during the countdown.";
+"! 命令执行延迟" = "! command delay";
+"检测到命令后等待多久再自动执行，留出时间检查命令" = "How long to wait before the command runs, so you can review it.";
+"关闭自动执行 ! 命令" = "Turn off auto-run";
+"可在设置中重新开启" = "You can turn it back on in Settings";
+"立即执行" = "Run now";
+"选择要执行的命令" = "Pick one to run";
+"执行" = "Run";
+"%d 秒后执行" = "Runs in %ds";
+"无法自动输入" = "Can't type here";
+"复制" = "Copy";

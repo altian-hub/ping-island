@@ -298,13 +298,13 @@ private struct HoverApprovalCard: View {
 
             HStack(spacing: 8) {
                 Button("Deny") {
-                    sessionMonitor.denyPermission(sessionId: session.sessionId, reason: nil)
+                    sessionMonitor.denyPermission(sessionId: session.sessionId, toolUseId: session.activePermission?.toolUseId, reason: nil)
                 }
                 .buttonStyle(HoverApprovalButtonStyle(background: Color.white.opacity(0.1)))
 
                 if let sessionAction = session.scopedApprovalAction {
                     Button(AppLocalization.string(sessionAction.buttonTitleKey)) {
-                        sessionMonitor.approvePermission(sessionId: session.sessionId, forSession: true)
+                        sessionMonitor.approvePermission(sessionId: session.sessionId, toolUseId: session.activePermission?.toolUseId, forSession: true)
                     }
                     .buttonStyle(
                         HoverApprovalButtonStyle(
@@ -315,7 +315,7 @@ private struct HoverApprovalCard: View {
                 }
 
                 Button("Allow") {
-                    sessionMonitor.approvePermission(sessionId: session.sessionId)
+                    sessionMonitor.approvePermission(sessionId: session.sessionId, toolUseId: session.activePermission?.toolUseId)
                 }
                 .buttonStyle(HoverApprovalButtonStyle(background: Color.white.opacity(0.92), foreground: .black))
             }

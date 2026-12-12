@@ -218,34 +218,42 @@ actor SessionStore {
             )
             return
         }
-        var session = sessions[sessionId] ?? createSession(from: event)
+        // Actor reentrancy: every `await` below lets another event for this same
+        // session run on the actor. Do all the async lookups against a scratch
+        // copy first, then re-read `sessions[sessionId]` and apply every mutation
+        // with no suspension point between that read and the final write.
+        // Writing back a copy taken before the awaits used to drop whatever a
+        // concurrent event did meanwhile (e.g. an approval card vanished).
         let tree = (event.pid != nil || event.tty != nil) ? ProcessTreeBuilder.shared.buildTree() : [:]
-
-        session.provider = event.provider
-        session.clientInfo = session.clientInfo.merged(with: event.clientInfo)
-        session.clientInfo = normalizedClientInfo(session.clientInfo, provider: event.provider, sessionId: sessionId)
-        session.ingress = event.ingress
-        session.pid = event.pid
-        if let pid = event.pid {
-            session.isInTmux = ProcessTreeBuilder.shared.isInTmux(pid: pid, tree: tree)
-        }
-        if let tty = event.tty {
-            session.tty = tty.replacingOccurrences(of: "/dev/", with: "")
-        }
-        if let runtimeClientInfo = await runtimeClientInfo(for: session, tree: tree) {
-            session.clientInfo = session.clientInfo.merged(with: runtimeClientInfo)
-            session.clientInfo = normalizedClientInfo(session.clientInfo, provider: event.provider, sessionId: sessionId)
+        var scratch = sessions[sessionId] ?? createSession(from: event)
+        applyHookIdentity(event, sessionId: sessionId, tree: tree, to: &scratch)
+        let runtimeClientInfo = await runtimeClientInfo(for: scratch, tree: tree)
+        if let runtimeClientInfo {
+            scratch.clientInfo = normalizedClientInfo(
+                scratch.clientInfo.merged(with: runtimeClientInfo),
+                provider: event.provider,
+                sessionId: sessionId
+            )
         }
         await TerminalAutomationPermissionCoordinator.shared.prepareIfNeeded(
             provider: event.provider,
-            clientInfo: session.clientInfo,
+            clientInfo: scratch.clientInfo,
             sessionId: sessionId
         )
-        if let enrichedGhosttyClientInfo = await enrichedGhosttyClientInfoIfNeeded(
-            current: session.clientInfo,
+        let enrichedGhosttyClientInfo = await enrichedGhosttyClientInfoIfNeeded(
+            current: scratch.clientInfo,
             event: event,
-            workspacePath: session.cwd
-        ) {
+            workspacePath: scratch.cwd
+        )
+
+        // ---- No `await` from here until `sessions[sessionId] = session`. ----
+        var session = sessions[sessionId] ?? createSession(from: event)
+        applyHookIdentity(event, sessionId: sessionId, tree: tree, to: &session)
+        if let runtimeClientInfo {
+            session.clientInfo = session.clientInfo.merged(with: runtimeClientInfo)
+            session.clientInfo = normalizedClientInfo(session.clientInfo, provider: event.provider, sessionId: sessionId)
+        }
+        if let enrichedGhosttyClientInfo {
             session.clientInfo = normalizedClientInfo(
                 session.clientInfo.merged(with: enrichedGhosttyClientInfo),
                 provider: event.provider,
@@ -263,7 +271,15 @@ actor SessionStore {
             && session.intervention?.awaitsExternalContinuation == true
             && session.clientInfo.prefersAnsweredQuestionFollowupAction
 
-        if event.status == "ended", !shouldPreserveEndedStopForAnsweredQuestion {
+        // SubagentStop reports a child finishing; the parent session keeps its
+        // phase, intervention and Always Allow. Old bridges still label it
+        // "ended", so never take the end-of-session path for it.
+        let isSubagentStop = event.event.caseInsensitiveCompare("SubagentStop") == .orderedSame
+        if !isSubagentStop {
+            session.lastPhaseEventAt = session.lastActivity
+        }
+
+        if event.status == "ended", !shouldPreserveEndedStopForAnsweredQuestion, !isSubagentStop {
             markSessionEnded(&session)
             sessions[sessionId] = session
             syncLinkedQoderChildSessions(for: session)
@@ -274,7 +290,9 @@ actor SessionStore {
             return
         }
 
-        let newPhase: SessionPhase = shouldPreserveEndedStopForAnsweredQuestion
+        let newPhase: SessionPhase = isSubagentStop
+            ? session.phase
+            : shouldPreserveEndedStopForAnsweredQuestion
             ? .waitingForInput
             : event.determinePhase()
         let intervention = event.intervention
@@ -288,7 +306,9 @@ actor SessionStore {
             session: session
         )
 
-        if let preservedPendingApproval {
+        if isSubagentStop {
+            // Keep the parent's phase as is.
+        } else if let preservedPendingApproval {
             Self.logger.debug(
                 "Preserving waitingForApproval for \(sessionId.prefix(8), privacy: .public) on \(event.event, privacy: .public)"
             )
@@ -320,7 +340,8 @@ actor SessionStore {
             if intervention.kind == .question {
                 session.phase = .waitingForInput
             }
-        } else if shouldClearIntervention(for: event, newPhase: newPhase, currentIntervention: session.intervention) {
+        } else if !isSubagentStop,
+                  shouldClearIntervention(for: event, newPhase: newPhase, currentIntervention: session.intervention) {
             session.intervention = nil
         }
 
@@ -364,6 +385,26 @@ actor SessionStore {
                 clientInfo: session.clientInfo,
                 cwd: session.cwd
             )
+        }
+    }
+
+    /// Synchronous identity fields a hook event stamps onto its session.
+    private func applyHookIdentity(
+        _ event: HookEvent,
+        sessionId: String,
+        tree: [Int: ProcessInfo],
+        to session: inout SessionState
+    ) {
+        session.provider = event.provider
+        session.clientInfo = session.clientInfo.merged(with: event.clientInfo)
+        session.clientInfo = normalizedClientInfo(session.clientInfo, provider: event.provider, sessionId: sessionId)
+        session.ingress = event.ingress
+        session.pid = event.pid
+        if let pid = event.pid {
+            session.isInTmux = ProcessTreeBuilder.shared.isInTmux(pid: pid, tree: tree)
+        }
+        if let tty = event.tty {
+            session.tty = tty.replacingOccurrences(of: "/dev/", with: "")
         }
     }
 
@@ -545,7 +586,7 @@ actor SessionStore {
         return PermissionContext(
             toolUseId: pendingTool.id,
             toolName: tool.name,
-            toolInput: nil,
+            toolInput: Self.permissionToolInput(from: tool.input),
             receivedAt: pendingTool.timestamp
         )
     }
@@ -682,18 +723,25 @@ actor SessionStore {
         session: inout SessionState
     ) async {
         guard session.clientInfo.brand == .qoder else { return }
+        let displayTitle = await prefetchQoderFallbackSubagentDisplayTitle(for: sessionId, session: session)
+        applyQoderFallbackSubagentPresentation(displayTitle, to: &session)
+    }
 
-        if session.isLinkedSubagentSession {
-            session.heuristicSubagentDisplayTitle = nil
-            return
-        }
-
-        let fallbackPresentation = await ConversationParser.shared.qoderFallbackSubagentPresentation(
+    private func prefetchQoderFallbackSubagentDisplayTitle(
+        for sessionId: String,
+        session: SessionState
+    ) async -> String? {
+        guard session.clientInfo.brand == .qoder, !session.isLinkedSubagentSession else { return nil }
+        return await ConversationParser.shared.qoderFallbackSubagentPresentation(
             sessionId: sessionId,
             cwd: session.cwd,
             explicitFilePath: session.clientInfo.sessionFilePath
-        )
-        session.heuristicSubagentDisplayTitle = fallbackPresentation?.displayTitle
+        )?.displayTitle
+    }
+
+    private func applyQoderFallbackSubagentPresentation(_ displayTitle: String?, to session: inout SessionState) {
+        guard session.clientInfo.brand == .qoder else { return }
+        session.heuristicSubagentDisplayTitle = session.isLinkedSubagentSession ? nil : displayTitle
     }
 
     private func syncLinkedQoderChildSessions(for parent: SessionState) {
@@ -766,7 +814,7 @@ actor SessionStore {
             let newPhase = SessionPhase.waitingForApproval(PermissionContext(
                 toolUseId: nextPending.id,
                 toolName: nextPending.name,
-                toolInput: nil,  // We don't have the input stored in chatItems
+                toolInput: nextPending.input,
                 receivedAt: nextPending.timestamp
             ))
             if session.phase.canTransition(to: newPhase) {
@@ -832,7 +880,7 @@ actor SessionStore {
                 let newPhase = SessionPhase.waitingForApproval(PermissionContext(
                     toolUseId: nextPending.id,
                     toolName: nextPending.name,
-                    toolInput: nil,
+                    toolInput: nextPending.input,
                     receivedAt: nextPending.timestamp
                 ))
                 session.phase = newPhase
@@ -867,14 +915,30 @@ actor SessionStore {
     }
 
     /// Find the next tool waiting for approval (excluding a specific tool ID)
-    private func findNextPendingTool(in session: SessionState, excluding toolId: String) -> (id: String, name: String, timestamp: Date)? {
+    private func findNextPendingTool(
+        in session: SessionState,
+        excluding toolId: String
+    ) -> (id: String, name: String, input: [String: AnyCodable]?, timestamp: Date)? {
         for item in session.chatItems {
             if item.id == toolId { continue }
             if case .toolCall(let tool) = item.type, tool.status == .waitingForApproval {
-                return (id: item.id, name: tool.name, timestamp: item.timestamp)
+                return (
+                    id: item.id,
+                    name: tool.name,
+                    input: Self.permissionToolInput(from: tool.input),
+                    timestamp: item.timestamp
+                )
             }
         }
         return nil
+    }
+
+    /// Re-derived approval cards (the next queued tool after one is resolved)
+    /// rebuild their `PermissionContext` from the chat item, so carry its input
+    /// over; without it a queued Bash card showed "Bash" with no command.
+    nonisolated static func permissionToolInput(from input: [String: String]) -> [String: AnyCodable]? {
+        guard !input.isEmpty else { return nil }
+        return input.mapValues { AnyCodable($0) }
     }
 
     private func processPermissionDenied(sessionId: String, toolUseId: String, reason: String?) async {
@@ -889,7 +953,7 @@ actor SessionStore {
             let newPhase = SessionPhase.waitingForApproval(PermissionContext(
                 toolUseId: nextPending.id,
                 toolName: nextPending.name,
-                toolInput: nil,
+                toolInput: nextPending.input,
                 receivedAt: nextPending.timestamp
             ))
             if session.phase.canTransition(to: newPhase) {
@@ -925,7 +989,7 @@ actor SessionStore {
             let newPhase = SessionPhase.waitingForApproval(PermissionContext(
                 toolUseId: nextPending.id,
                 toolName: nextPending.name,
-                toolInput: nil,
+                toolInput: nextPending.input,
                 receivedAt: nextPending.timestamp
             ))
             if session.phase.canTransition(to: newPhase) {
@@ -973,38 +1037,67 @@ actor SessionStore {
     // MARK: - File Update Processing
 
     private func processFileUpdate(_ payload: FileUpdatePayload) async {
-        guard var session = sessions[payload.sessionId] else { return }
+        guard let snapshot = sessions[payload.sessionId] else { return }
 
-        if !payload.messages.isEmpty {
-            session.lastActivity = Date()
-            let shouldResumeEndedSession = payload.isIncremental
-                && payload.messages.contains(where: { $0.role == .user })
-            promoteSessionForTranscriptActivity(
-                &session,
-                allowEndedResume: shouldResumeEndedSession
-            )
-        }
-
-        // Update conversationInfo from JSONL (summary, lastMessage, etc.)
+        // Actor reentrancy: do every async parse first, against a snapshot. The
+        // mutations below re-read `sessions` and run with no suspension point
+        // before the write, so concurrent hook events are not overwritten.
         let conversationInfo = await ConversationParser.shared.parse(
             sessionId: payload.sessionId,
-            cwd: session.cwd,
-            explicitFilePath: session.clientInfo.sessionFilePath
+            cwd: snapshot.cwd,
+            explicitFilePath: snapshot.clientInfo.sessionFilePath
         )
-        session.conversationInfo = conversationInfo
 
         // Catch the title-gen helper whose prompt only surfaces once the transcript is
         // parsed (it never arrived in a hook message): drop the row and free its caches
         // rather than leave a hidden ghost lingering in memory.
-        if session.provider == .claude, conversationInfo.isTitleGenerationPrompt {
+        if snapshot.provider == .claude, conversationInfo.isTitleGenerationPrompt {
             ignoredClaudeTitleGenSessionIDs.insert(payload.sessionId)
             await purgeClaudeTitleGenSession(
                 sessionId: payload.sessionId,
-                fallbackCwd: session.cwd,
-                fallbackFilePath: session.clientInfo.sessionFilePath
+                fallbackCwd: snapshot.cwd,
+                fallbackFilePath: snapshot.clientInfo.sessionFilePath
             )
             return
         }
+
+        let subagentToolsByAgentId = await prefetchSubagentTools(
+            cwd: payload.cwd,
+            structuredResults: payload.structuredResults
+        )
+        let qoderFallbackIntervention: SessionIntervention? = snapshot.clientInfo.brand == .qoder
+            ? await ConversationParser.shared.qoderFallbackIntervention(sessionId: payload.sessionId)
+            : nil
+        let qoderSubagentDisplayTitle = await prefetchQoderFallbackSubagentDisplayTitle(
+            for: payload.sessionId,
+            session: snapshot
+        )
+
+        // ---- No `await` from here until `sessions[payload.sessionId] = session`. ----
+        guard var session = sessions[payload.sessionId] else { return }
+
+        if !payload.messages.isEmpty {
+            session.lastActivity = Date()
+            // The sync is debounced and can land after the hook/interrupt that
+            // set the current phase. Only messages written after that event (and
+            // not the "[Request interrupted by user]" marker) count as fresh work;
+            // otherwise a late sync would undo `.idle`/`.waitingForInput`/`.ended`.
+            let promotingMessages = Self.transcriptMessagesThatCanPromote(
+                payload.messages,
+                after: session.lastPhaseEventAt
+            )
+            if !promotingMessages.isEmpty {
+                let shouldResumeEndedSession = payload.isIncremental
+                    && promotingMessages.contains(where: { $0.role == .user })
+                promoteSessionForTranscriptActivity(
+                    &session,
+                    allowEndedResume: shouldResumeEndedSession
+                )
+            }
+        }
+
+        // Update conversationInfo from JSONL (summary, lastMessage, etc.)
+        session.conversationInfo = conversationInfo
 
         // Handle /clear reconciliation - remove items that no longer exist in parser state
         if session.needsClearReconciliation {
@@ -1126,16 +1219,16 @@ actor SessionStore {
 
         session.toolTracker.lastSyncTime = Date()
 
-        await populateSubagentToolsFromAgentFiles(
+        populateSubagentToolsFromAgentFiles(
             session: &session,
-            cwd: payload.cwd,
-            structuredResults: payload.structuredResults
+            structuredResults: payload.structuredResults,
+            subagentToolsByAgentId: subagentToolsByAgentId
         )
 
-        await applyQoderFallbackIntervention(to: &session)
+        applyQoderFallbackIntervention(to: &session, prefetched: qoderFallbackIntervention)
         applyClaudeTranscriptQuestionFallback(to: &session)
         clearAnsweredQuestionIntervention(in: &session, completedToolIds: payload.completedToolIds)
-        await refreshQoderFallbackSubagentPresentation(for: payload.sessionId, session: &session)
+        applyQoderFallbackSubagentPresentation(qoderSubagentDisplayTitle, to: &session)
 
         if payload.isIncremental,
            let continuationAnsweredAt = session.intervention?.externalContinuationAnsweredAt,
@@ -1158,6 +1251,21 @@ actor SessionStore {
             toolResults: payload.toolResults,
             structuredResults: payload.structuredResults
         )
+    }
+
+    nonisolated static func transcriptMessagesThatCanPromote(
+        _ messages: [ChatMessage],
+        after lastPhaseEventAt: Date?
+    ) -> [ChatMessage] {
+        messages.filter { message in
+            let isInterruptMarker = message.content.contains { block in
+                if case .interrupted = block { return true }
+                return false
+            }
+            guard !isInterruptMarker else { return false }
+            guard let lastPhaseEventAt else { return true }
+            return message.timestamp > lastPhaseEventAt
+        }
     }
 
     /// Transcript updates are the strongest signal that a previously dormant session
@@ -1240,12 +1348,31 @@ actor SessionStore {
         }
     }
 
+    /// Parse the subagent tool lists for every Task result up front, so the
+    /// caller can apply them later without suspending.
+    private func prefetchSubagentTools(
+        cwd: String,
+        structuredResults: [String: ToolResultData]
+    ) async -> [String: [SubagentToolInfo]] {
+        var toolsByAgentId: [String: [SubagentToolInfo]] = [:]
+        for result in structuredResults.values {
+            guard case .task(let taskResult) = result,
+                  !taskResult.agentId.isEmpty,
+                  toolsByAgentId[taskResult.agentId] == nil else { continue }
+            toolsByAgentId[taskResult.agentId] = await ConversationParser.shared.parseSubagentTools(
+                agentId: taskResult.agentId,
+                cwd: cwd
+            )
+        }
+        return toolsByAgentId
+    }
+
     /// Populate subagent tools for Task tools using their agent JSONL files
     private func populateSubagentToolsFromAgentFiles(
         session: inout SessionState,
-        cwd: String,
-        structuredResults: [String: ToolResultData]
-    ) async {
+        structuredResults: [String: ToolResultData],
+        subagentToolsByAgentId: [String: [SubagentToolInfo]]
+    ) {
         for i in 0..<session.chatItems.count {
             guard case .toolCall(var tool) = session.chatItems[i].type,
                   tool.name == "Task",
@@ -1262,10 +1389,7 @@ actor SessionStore {
                 session.subagentState.agentDescriptions[taskResult.agentId] = description
             }
 
-            let subagentToolInfos = await ConversationParser.shared.parseSubagentTools(
-                agentId: taskResult.agentId,
-                cwd: cwd
-            )
+            let subagentToolInfos = subagentToolsByAgentId[taskResult.agentId] ?? []
 
             guard !subagentToolInfos.isEmpty else { continue }
 
@@ -1443,6 +1567,7 @@ actor SessionStore {
         if session.phase.canTransition(to: .idle) {
             session.phase = .idle
         }
+        session.lastPhaseEventAt = Date()
 
         sessions[sessionId] = session
         syncLinkedQoderChildSessions(for: session)
@@ -1504,6 +1629,7 @@ actor SessionStore {
         for session in deadSessions {
             let sessionId = session.sessionId
             sessions.removeValue(forKey: sessionId)
+            stopInterruptWatcher(sessionId: sessionId)
             clearCodexSessionAliases(for: sessionId)
             cancelPendingSync(sessionId: sessionId)
             cancelPendingCodexPlaceholderPrune(sessionId: sessionId)
@@ -1531,6 +1657,13 @@ actor SessionStore {
     }
 
     private nonisolated static func sessionIsDead(_ session: SessionState) -> Bool {
+        // Remote transcripts live on the SSH host; a pending approval/question
+        // means the agent is blocked on us. Neither is dead.
+        if session.ingress == .remoteBridge
+            || session.needsApprovalResponse
+            || session.intervention != nil {
+            return false
+        }
         guard let path = session.clientInfo.sessionFilePath, !path.isEmpty else {
             return session.provider == .claude
         }
@@ -1564,7 +1697,12 @@ actor SessionStore {
         cancelPendingSync(sessionId: resolvedSessionId)
         cancelPendingCodexPlaceholderPrune(sessionId: resolvedSessionId)
         cancelPendingQoderConversationPoll(sessionId: resolvedSessionId)
+        stopInterruptWatcher(sessionId: resolvedSessionId)
+        if sessionId != resolvedSessionId {
+            stopInterruptWatcher(sessionId: sessionId)
+        }
         for childSessionId in linkedChildSessionIDs {
+            stopInterruptWatcher(sessionId: childSessionId)
             clearCodexSessionAliases(for: childSessionId)
             cancelPendingSync(sessionId: childSessionId)
             cancelPendingCodexPlaceholderPrune(sessionId: childSessionId)
@@ -1593,6 +1731,16 @@ actor SessionStore {
         session.intervention = nil
         session.autoApprovePermissions = false
         session.lastActivity = Date()
+        stopInterruptWatcher(sessionId: session.sessionId)
+    }
+
+    /// Release the session's JSONL interrupt watcher (an fd + DispatchSource).
+    /// Fire-and-forget on the main actor so the store never suspends here.
+    /// A later hook that resumes the session re-arms it (SessionMonitor).
+    private nonisolated func stopInterruptWatcher(sessionId: String) {
+        Task { @MainActor in
+            InterruptWatcherManager.shared.stopWatching(sessionId: sessionId)
+        }
     }
 
     private func scheduleFinalSessionSync(for session: SessionState) {
@@ -1657,6 +1805,15 @@ actor SessionStore {
         structuredResults: [String: ToolResultData],
         conversationInfo: ConversationInfo
     ) async {
+        guard let snapshot = sessions[sessionId] else { return }
+        // Async lookups first; no suspension between the re-read and the write.
+        let qoderFallbackIntervention: SessionIntervention? = snapshot.clientInfo.brand == .qoder
+            ? await ConversationParser.shared.qoderFallbackIntervention(sessionId: sessionId)
+            : nil
+        let qoderSubagentDisplayTitle = await prefetchQoderFallbackSubagentDisplayTitle(
+            for: sessionId,
+            session: snapshot
+        )
         guard var session = sessions[sessionId] else { return }
 
         // Update conversationInfo (summary, lastMessage, etc.)
@@ -1687,10 +1844,10 @@ actor SessionStore {
         // Sort by timestamp
         session.chatItems.sort { $0.timestamp < $1.timestamp }
 
-        await applyQoderFallbackIntervention(to: &session)
+        applyQoderFallbackIntervention(to: &session, prefetched: qoderFallbackIntervention)
         applyClaudeTranscriptQuestionFallback(to: &session)
         clearAnsweredQuestionIntervention(in: &session, completedToolIds: completedTools)
-        await refreshQoderFallbackSubagentPresentation(for: sessionId, session: &session)
+        applyQoderFallbackSubagentPresentation(qoderSubagentDisplayTitle, to: &session)
 
         sessions[sessionId] = session
     }
@@ -1809,11 +1966,14 @@ actor SessionStore {
     }
 
     private func refreshQoderFallbackState(sessionId: String) async {
+        guard sessions[sessionId]?.clientInfo.brand == .qoder else { return }
+        let fallbackIntervention = await ConversationParser.shared.qoderFallbackIntervention(sessionId: sessionId)
+        // Re-read after the await so a concurrent event's changes are kept.
         guard var session = sessions[sessionId], session.clientInfo.brand == .qoder else { return }
 
         let previousPhase = session.phase
         let previousIntervention = session.intervention
-        await applyQoderFallbackIntervention(to: &session)
+        applyQoderFallbackIntervention(to: &session, prefetched: fallbackIntervention)
 
         guard session.phase != previousPhase || session.intervention != previousIntervention else {
             return
@@ -2411,6 +2571,17 @@ actor SessionStore {
 
     private func applyQoderFallbackIntervention(to session: inout SessionState) async {
         guard session.clientInfo.brand == .qoder else { return }
+        let fallbackIntervention = await ConversationParser.shared.qoderFallbackIntervention(sessionId: session.sessionId)
+        applyQoderFallbackIntervention(to: &session, prefetched: fallbackIntervention)
+    }
+
+    /// Synchronous half of `applyQoderFallbackIntervention`, for callers that
+    /// must not suspend between reading and writing `sessions`.
+    private func applyQoderFallbackIntervention(
+        to session: inout SessionState,
+        prefetched fallbackIntervention: SessionIntervention?
+    ) {
+        guard session.clientInfo.brand == .qoder else { return }
 
         let fallbackSources: Set<String> = [
             "qoderConversationHistory",
@@ -2443,8 +2614,6 @@ actor SessionStore {
             }
             return
         }
-
-        let fallbackIntervention = await ConversationParser.shared.qoderFallbackIntervention(sessionId: session.sessionId)
 
         if let fallbackIntervention {
             session.intervention = mergedQoderQuestionIntervention(
@@ -2975,6 +3144,7 @@ actor SessionStore {
         cancelPendingSync(sessionId: previousSessionId)
         cancelPendingCodexPlaceholderPrune(sessionId: previousSessionId)
         cancelPendingQoderConversationPoll(sessionId: previousSessionId)
+        stopInterruptWatcher(sessionId: previousSessionId)
 
         let migratedSession = SessionState(
             sessionId: currentSessionId,
@@ -3232,6 +3402,7 @@ actor SessionStore {
         let cwd = existing?.cwd ?? fallbackCwd
         let filePath = existing?.clientInfo.sessionFilePath ?? fallbackFilePath
         sessions.removeValue(forKey: sessionId)
+        stopInterruptWatcher(sessionId: sessionId)
         cancelPendingSync(sessionId: sessionId)
         cancelPendingCodexPlaceholderPrune(sessionId: sessionId)
         cancelPendingQoderConversationPoll(sessionId: sessionId)
@@ -3306,6 +3477,7 @@ actor SessionStore {
         sessions.removeValue(forKey: sessionId)
         clearCodexSessionAliases(for: sessionId)
         cancelPendingSync(sessionId: sessionId)
+        stopInterruptWatcher(sessionId: sessionId)
         publishState()
     }
 
@@ -3325,6 +3497,7 @@ actor SessionStore {
             clearCodexSessionAliases(for: sessionId)
             cancelPendingSync(sessionId: sessionId)
             cancelPendingCodexPlaceholderPrune(sessionId: sessionId)
+            stopInterruptWatcher(sessionId: sessionId)
         }
         return expiredSessionIDs
     }

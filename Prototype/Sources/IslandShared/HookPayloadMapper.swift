@@ -288,6 +288,12 @@ public enum HookPayloadMapper {
             }
             return SessionStatus(kind: .active)
         }
+        // A subagent finishing is not the parent session finishing: the parent
+        // turn is still running. Mapping it to `.completed` used to end the
+        // parent (clearing its approval card and per-session Always Allow).
+        if lowered.contains("subagentstop") {
+            return SessionStatus(kind: .active)
+        }
         if lowered.contains("stop") || lowered.contains("end") {
             return SessionStatus(kind: .completed)
         }

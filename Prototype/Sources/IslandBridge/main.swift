@@ -16,8 +16,14 @@ private let islandShutdownWrite: Int32 = Int32(SHUT_WR)
 
 @main
 struct IslandBridgeMain {
-    private static let stdinInitialPollTimeoutMs = 100
-    private static let stdinFollowUpPollTimeoutMs = 10
+    /// How long to wait for the *first* stdin byte. Agent CLIs write the hook
+    /// payload immediately; a pipe that stays silent this long has no payload.
+    private static let stdinInitialPollTimeoutMs = 1_000
+    /// Overall cap on reading stdin once data has started arriving. The reader
+    /// returns as soon as it has a complete JSON object or sees EOF; the deadline
+    /// only guards against a writer that stalls without closing the pipe.
+    /// (The old 10ms follow-up gap returned partial JSON for slow writers.)
+    private static let stdinOverallDeadlineMs = 5_000
 
     static func main() async {
         Self.configureProcessSignalHandling()
@@ -159,6 +165,9 @@ struct IslandBridgeMain {
         var data = Data()
         var sawFirstChunk = false
         var completionState = JSONStreamCompletionState()
+        let startedAt = DispatchTime.now().uptimeNanoseconds
+        let overallDeadline = startedAt + UInt64(stdinOverallDeadlineMs) * 1_000_000
+        let firstChunkDeadline = startedAt + UInt64(stdinInitialPollTimeoutMs) * 1_000_000
 
         while true {
             if completionState.isCompleteTopLevelObject,
@@ -166,8 +175,13 @@ struct IslandBridgeMain {
                 return data
             }
 
+            let now = DispatchTime.now().uptimeNanoseconds
+            let deadline = sawFirstChunk ? overallDeadline : firstChunkDeadline
+            guard now < deadline else {
+                return data
+            }
             var descriptor = pollfd(fd: stdinFD, events: Int16(POLLIN | POLLHUP), revents: 0)
-            let timeout = Int32(sawFirstChunk ? stdinFollowUpPollTimeoutMs : stdinInitialPollTimeoutMs)
+            let timeout = Int32(max(1, (deadline - now) / 1_000_000))
             let pollResult = poll(&descriptor, 1, timeout)
 
             if pollResult == 0 {
@@ -345,9 +359,18 @@ private enum BridgeDebugLogger {
     ) throws {
         guard let target = debugTarget(for: envelope) else { return }
 
+        // Raw hook payloads can hold prompts, file contents and command lines.
+        // Only log them when the user opted in (see `resolvedPolicy`).
+        let policy = resolvedPolicy(for: target, environment: environment)
+        guard policy.isEnabled else { return }
+
         let fileManager = FileManager.default
         let directory = debugDirectory(for: target, environment: environment)
-        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        try fileManager.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
 
         let record = BridgeDebugRecord(
             id: UUID(),
@@ -382,10 +405,14 @@ private enum BridgeDebugLogger {
             let pruneRoot = debugRootDirectory(for: target, environment: environment)
             try? BridgeDebugLogPruner.prune(
                 directory: pruneRoot,
-                policy: .default,
+                policy: policy,
                 excludingFileNames: [fileURL.lastPathComponent]
             )
-            fileManager.createFile(atPath: fileURL.path, contents: nil)
+            fileManager.createFile(
+                atPath: fileURL.path,
+                contents: nil,
+                attributes: [.posixPermissions: 0o600]
+            )
         }
 
         let handle = try FileHandle(forWritingTo: fileURL)
@@ -393,6 +420,31 @@ private enum BridgeDebugLogger {
         handle.seekToEndOfFile()
         handle.write(data)
         handle.write(Data("\n".utf8))
+    }
+
+    /// Debug logging is OFF unless the user opts in, by either:
+    /// - `PING_ISLAND_BRIDGE_DEBUG_LOG=1` (or `PING_ISLAND_CODEX_HOOK_DEBUG_DIR`
+    ///   for the Codex target) in the hook's environment, or
+    /// - a `~/.ping-island-debug/bridge-debug-policy.json` file holding a
+    ///   `BridgeDebugLogPolicy` JSON object (`debugLoggingEnabled`, retention,
+    ///   size cap).
+    static func resolvedPolicy(for target: String, environment: [String: String]) -> BridgeDebugLogPolicy {
+        let policyURL = defaultDebugRoot().appendingPathComponent("bridge-debug-policy.json")
+        if let data = try? Data(contentsOf: policyURL),
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            return BridgeDebugLogPolicy(jsonObject: object)
+        }
+
+        let flag = environment["PING_ISLAND_BRIDGE_DEBUG_LOG"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if let flag, ["1", "true", "yes", "on"].contains(flag) {
+            return BridgeDebugLogPolicy(isEnabled: true)
+        }
+        if customCodexDebugDirectory(for: target, environment: environment) != nil {
+            return BridgeDebugLogPolicy(isEnabled: true)
+        }
+        return BridgeDebugLogPolicy(isEnabled: false)
     }
 
     private static func debugTarget(for envelope: BridgeEnvelope) -> String? {
@@ -528,17 +580,47 @@ private enum SocketClient {
         }
 
         let data = try BridgeCodec.encodeEnvelope(envelope)
-        _ = data.withUnsafeBytes { buffer in
-            write(fd, buffer.baseAddress, buffer.count)
+        // write(2) on a stream socket may accept fewer bytes than asked; loop.
+        let didWriteAll = data.withUnsafeBytes { rawBuffer -> Bool in
+            guard let base = rawBuffer.baseAddress else { return true }
+            var written = 0
+            while written < rawBuffer.count {
+                let result = write(fd, base.advanced(by: written), rawBuffer.count - written)
+                if result > 0 {
+                    written += result
+                } else if result < 0, errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+        guard didWriteAll else {
+            throw BridgeError.connectionFailed
         }
         shutdown(fd, islandShutdownWrite)
 
+        // Read the whole response until the app closes its end. A single
+        // 4096-byte read truncated larger responses (e.g. long updatedInput /
+        // answers), which then failed to decode.
+        var responseData = Data()
         var buffer = [UInt8](repeating: 0, count: 4096)
-        let count = read(fd, &buffer, buffer.count)
-        guard count > 0 else {
+        while true {
+            let count = read(fd, &buffer, buffer.count)
+            if count > 0 {
+                responseData.append(buffer, count: count)
+                continue
+            }
+            if count < 0, errno == EINTR {
+                continue
+            }
+            break
+        }
+        guard !responseData.isEmpty else {
             return BridgeResponse(requestID: envelope.id)
         }
-        return try BridgeCodec.decodeResponse(Data(buffer.prefix(count)))
+        return try BridgeCodec.decodeResponse(responseData)
     }
 }
 
@@ -1016,6 +1098,13 @@ private enum RemoteBridgeMessageBuilder {
             return "waiting_for_input"
         }
 
+        // SubagentStop is non-terminal for the parent session. Older bridges map
+        // it to `.completed` (any event containing "stop"); never let that end
+        // the running parent.
+        if eventType.caseInsensitiveCompare("SubagentStop") == .orderedSame {
+            return "processing"
+        }
+
         switch status {
         case .waitingForApproval:
             return "waiting_for_approval"
@@ -1040,7 +1129,7 @@ private enum RemoteBridgeMessageBuilder {
         switch eventType {
         case "SessionEnd":
             return "ended"
-        case "SessionStart", "Stop", "SubagentStop":
+        case "SessionStart", "Stop":
             return "waiting_for_input"
         case "UserPromptSubmit", "PostToolUse":
             return "processing"

@@ -405,6 +405,13 @@ private extension BridgeEnvelope {
             return "waiting_for_input"
         }
 
+        // SubagentStop is non-terminal for the parent session. Older bridges map
+        // it to `.completed` (any event containing "stop"); never let that end
+        // the running parent.
+        if eventType.caseInsensitiveCompare("SubagentStop") == .orderedSame {
+            return "processing"
+        }
+
         switch status {
         case .waitingForApproval:
             return "waiting_for_approval"
@@ -429,7 +436,7 @@ private extension BridgeEnvelope {
         switch eventType {
         case "SessionEnd":
             return "ended"
-        case "SessionStart", "Stop", "SubagentStop":
+        case "SessionStart", "Stop":
             return "waiting_for_input"
         case "UserPromptSubmit", "PostToolUse":
             return "processing"

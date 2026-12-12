@@ -101,6 +101,11 @@ struct SessionState: Equatable, Identifiable, Sendable {
     /// This removes pre-/clear items that no longer exist in the JSONL
     var needsClearReconciliation: Bool
 
+    /// When the last phase-setting event (hook or interrupt) was applied. A
+    /// debounced transcript sync can land after that event; only transcript
+    /// messages newer than this may promote the session back to `.processing`.
+    var lastPhaseEventAt: Date? = nil
+
     // MARK: - Timestamps
 
     var lastActivity: Date
@@ -430,6 +435,12 @@ struct SessionState: Equatable, Identifiable, Sendable {
     /// file on disk is missing or zero bytes.
     nonisolated var isLikelyEmptyClaudePlaceholderForUI: Bool {
         guard provider == .claude else { return false }
+        // A remote (SSH) session's transcript lives on the remote host, so the
+        // local file check below says nothing about it. Never hide those.
+        guard ingress != .remoteBridge else { return false }
+        // A pending approval or question means the CLI is blocked on us; hiding
+        // the row would leave the user with no way to answer it.
+        guard !needsApprovalResponse, intervention == nil else { return false }
         // The Claude Code 2.1.x prewarm/swarm fires SessionStart + PreToolUse hooks for
         // helper session_ids that never persist a rollout file. PI populates chatItems,
         // intervention, and conversationInfo from those hooks, so any in-memory field

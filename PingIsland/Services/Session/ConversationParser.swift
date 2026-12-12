@@ -520,6 +520,10 @@ actor ConversationParser {
         return content.contains("<command-name>/clear</command-name>")
     }
 
+    private static func isCompleteJSONObject(_ data: Data) -> Bool {
+        (try? JSONSerialization.jsonObject(with: data)) is [String: Any]
+    }
+
     /// Parse only new lines since last read (incremental)
     private func parseNewLines(
         filePath: String,
@@ -542,20 +546,46 @@ actor ConversationParser {
             state = IncrementalParseState()
         }
 
+        // Only *new* messages are returned. When nothing new is readable (no new
+        // bytes, a seek/read/decode failure, or only a partial trailing line) the
+        // answer is [] — returning `state.messages` here made callers treat the
+        // whole transcript as new, replaying it and flipping `.ended` sessions
+        // back to `.processing` on a final sync.
         if fileSize == state.lastFileOffset {
-            return state.messages
+            return []
         }
 
         do {
             try fileHandle.seek(toOffset: state.lastFileOffset)
         } catch {
-            return state.messages
+            return []
         }
 
-        guard let newData = try? fileHandle.readToEnd(),
-              let newContent = String(data: newData, encoding: .utf8) else {
-            return state.messages
+        guard let readData = try? fileHandle.readToEnd(), !readData.isEmpty else {
+            return []
         }
+
+        // Consume only complete lines (up to and including the last "\n"). A
+        // trailing line without a newline may still be mid-write; leave it for
+        // the next read instead of skipping past it. The one exception is a
+        // trailing segment that already parses as a whole JSON object (a writer
+        // that omits the final newline): that line is complete, so take it. The
+        // offset advances by the bytes actually consumed, not by the `fileSize`
+        // sampled before the read (the file can grow in between).
+        let newData: Data
+        let trailingStart = readData.lastIndex(of: UInt8(ascii: "\n")).map { readData.index(after: $0) }
+            ?? readData.startIndex
+        let trailing = readData[trailingStart...]
+        if trailing.isEmpty || Self.isCompleteJSONObject(Data(trailing)) {
+            newData = readData
+        } else {
+            newData = readData[readData.startIndex..<trailingStart]
+        }
+        guard !newData.isEmpty,
+              let newContent = String(data: newData, encoding: .utf8) else {
+            return []
+        }
+        let consumedEndOffset = state.lastFileOffset + UInt64(newData.count)
 
         state.clearPending = false
         let isIncrementalRead = state.lastFileOffset > 0
@@ -573,7 +603,7 @@ actor ConversationParser {
                 state.messages.append(message)
             }
 
-            state.lastFileOffset = fileSize
+            state.lastFileOffset = consumedEndOffset
             return newMessages
         }
 
@@ -642,7 +672,7 @@ actor ConversationParser {
             }
         }
 
-        state.lastFileOffset = fileSize
+        state.lastFileOffset = consumedEndOffset
         return newMessages
     }
 

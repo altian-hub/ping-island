@@ -41,6 +41,56 @@ struct IDEExtensionInstaller {
         install(profile)
     }
 
+    private static var didRefreshOutdatedInstallations = false
+
+    /// Rewrites installed copies of the generated extension whose `extension.js`
+    /// differs from what this build generates. Older copies kept a `/setup?probe=`
+    /// handler that wrote to any path named in the URI, so an installed copy must
+    /// not stay on the old script just because the app version did not change.
+    /// Runs at most once per process.
+    static func refreshOutdatedInstallationsIfNeeded() {
+        guard !didRefreshOutdatedInstallations else { return }
+        didRefreshOutdatedInstallations = true
+
+        for profile in ClientProfileRegistry.ideExtensionProfiles {
+            refreshOutdatedInstallation(profile)
+        }
+    }
+
+    @discardableResult
+    static func refreshOutdatedInstallation(_ profile: ManagedIDEExtensionProfile) -> Bool {
+        let expectedScript = extensionJS(for: profile)
+        var firstRefreshedRoot: URL?
+
+        for rootURL in candidateExtensionRootURLs(for: profile) {
+            let installedURLs = generatedExtensionDirectoryURLs(in: rootURL)
+            guard !installedURLs.isEmpty else { continue }
+
+            let isCurrent = installedURLs.allSatisfy { extensionURL in
+                guard extensionURL.lastPathComponent == extensionDirectoryName else {
+                    return false
+                }
+                let installedScript = try? String(
+                    contentsOf: extensionURL.appendingPathComponent("extension.js"),
+                    encoding: .utf8
+                )
+                return installedScript == expectedScript
+            }
+            guard !isCurrent else { continue }
+
+            installExtension(in: rootURL, profile: profile)
+            firstRefreshedRoot = firstRefreshedRoot ?? rootURL
+        }
+
+        guard let firstRefreshedRoot else { return false }
+        syncExtensionRegistries(for: profile, rootURL: firstRefreshedRoot)
+        return true
+    }
+
+    static func generatedExtensionScriptForTesting(_ profile: ManagedIDEExtensionProfile) -> String {
+        extensionJS(for: profile)
+    }
+
     static func uninstall(_ profile: ManagedIDEExtensionProfile) {
         for rootURL in candidateExtensionRootURLs(for: profile) {
             for extensionURL in generatedExtensionDirectoryURLs(in: rootURL) {
@@ -369,7 +419,6 @@ struct IDEExtensionInstaller {
         return """
         const vscode = require('vscode');
         const childProcess = require('child_process');
-        const fs = require('fs');
 
         function runCommand(command, args) {
             try {
@@ -417,21 +466,6 @@ struct IDEExtensionInstaller {
             }
 
             console.warn(`[ping-island] ${message}`, JSON.stringify(details));
-        }
-
-        function writeProbeFile(path, contents) {
-            if (!path) return false;
-
-            try {
-                fs.writeFileSync(path, contents, { encoding: 'utf8' });
-                return true;
-            } catch (error) {
-                logWarn('Failed to write setup probe file', {
-                    path,
-                    message: error?.message || String(error),
-                });
-                return false;
-            }
         }
 
         function readTTY(pid) {
@@ -697,25 +731,10 @@ struct IDEExtensionInstaller {
 
         \(sessionFocusLogic)
 
+        // The setup URI only confirms that the IDE allowed Ping Island's URIs.
+        // It must never touch the file system: any web page can open this URI.
         async function handleSetupURI(uri) {
-            const params = new URLSearchParams(uri.query);
-            const probePath = params.get('probe') || params.get('probePath');
-            const details = {
-                path: uri.path,
-                query: uri.query || null,
-                probePath,
-            };
-
-            logInfo('Received setup URI', details);
-
-            if (probePath) {
-                writeProbeFile(probePath, JSON.stringify({
-                    ok: true,
-                    path: uri.path,
-                    query: uri.query || '',
-                    handledAt: new Date().toISOString(),
-                }));
-            }
+            logInfo('Received setup URI', { path: uri.path });
 
             await vscode.window.showInformationMessage('Ping Island is ready in \(profile.title).');
         }

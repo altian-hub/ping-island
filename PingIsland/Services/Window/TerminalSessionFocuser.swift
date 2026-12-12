@@ -116,6 +116,13 @@ actor TerminalSessionFocuser {
                 )
                 return false
             }
+            guard let validatedTTY = Self.validatedTTYName(tty) else {
+                logger.debug("Rejected malformed tty for Terminal bundle \(bundleIdentifier, privacy: .public); skipping AppleScript fallback")
+                await FocusDiagnosticsStore.shared.record(
+                    "TerminalFocus terminal skip-invalid-tty terminalPid=\(terminalPid)"
+                )
+                return false
+            }
             guard await TerminalAutomationPermissionCoordinator.shared.ensurePermissionIfNeeded(
                 terminalPid: terminalPid,
                 bundleIdentifier: bundleIdentifier,
@@ -127,7 +134,7 @@ actor TerminalSessionFocuser {
                 )
                 return false
             }
-            return await runAppleScript(lines: terminalScriptLines(for: tty))
+            return await runAppleScript(lines: Self.terminalScriptLines(forValidatedTTY: validatedTTY))
         case "com.googlecode.iterm2":
             let iTermSessionIdentifier = clientInfo?.iTermSessionIdentifier ?? clientInfo?.terminalSessionIdentifier
             guard let selector = iTermScriptSelector(
@@ -229,10 +236,7 @@ actor TerminalSessionFocuser {
             queryItems.append(URLQueryItem(name: "sessionId", value: sessionId))
         }
 
-        if let normalizedTTY = tty?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "/dev/", with: ""),
-           !normalizedTTY.isEmpty {
+        if let normalizedTTY = Self.validatedTTYName(tty) {
             queryItems.append(URLQueryItem(name: "tty", value: normalizedTTY))
         }
 
@@ -254,6 +258,10 @@ actor TerminalSessionFocuser {
         if let iTermSessionIdentifier = clientInfo?.iTermSessionIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
            !iTermSessionIdentifier.isEmpty {
             queryItems.append(URLQueryItem(name: "iTermSessionId", value: iTermSessionIdentifier))
+        }
+
+        await MainActor.run {
+            IDEExtensionInstaller.refreshOutdatedInstallationsIfNeeded()
         }
 
         guard !queryItems.isEmpty,
@@ -329,13 +337,14 @@ actor TerminalSessionFocuser {
         return Self.parseGhosttyTerminalSnapshot(output)
     }
 
-    private func terminalScriptLines(for tty: String) -> [String] {
-        let normalizedTTY = tty.replacingOccurrences(of: "/dev/", with: "")
-        let fullTTY = "/dev/\(normalizedTTY)"
+    /// Builds the Terminal.app selection script. `validatedTTY` must come from
+    /// `validatedTTYName(_:)`; it is still passed through the string-literal escaper.
+    static func terminalScriptLines(forValidatedTTY validatedTTY: String) -> [String] {
+        let fullTTY = "/dev/\(validatedTTY)"
 
         return [
-            "set shortTTY to \"\(normalizedTTY)\"",
-            "set fullTTY to \"\(fullTTY)\"",
+            "set shortTTY to \(appleScriptStringLiteral(validatedTTY))",
+            "set fullTTY to \(appleScriptStringLiteral(fullTTY))",
             "tell application id \"com.apple.Terminal\"",
             "repeat with theWindow in windows",
             "repeat with theTab in tabs of theWindow",
@@ -419,10 +428,7 @@ actor TerminalSessionFocuser {
         titleHint: String? = nil
     ) -> ITermScriptSelector? {
         let normalizedSessionIdentifier = normalizedITermSessionIdentifier(sessionIdentifier)
-        let normalizedTTY = tty?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "/dev/", with: "")
-        let usableTTY = normalizedTTY?.isEmpty == false ? normalizedTTY : nil
+        let usableTTY = Self.validatedTTYName(tty)
         let usableSessionIdentifier = usableTTY == nil && normalizedSessionIdentifier?.isEmpty == false
             ? normalizedSessionIdentifier
             : nil
@@ -528,7 +534,7 @@ actor TerminalSessionFocuser {
             let fullTTY = "/dev/\(usableTTY)"
             lines.append(contentsOf: [
                 "set sessionTTY to tty of theSession",
-                "if sessionTTY is \"\(usableTTY)\" or sessionTTY is \"\(fullTTY)\" then"
+                "if sessionTTY is \(Self.appleScriptStringLiteral(usableTTY)) or sessionTTY is \(Self.appleScriptStringLiteral(fullTTY)) then"
             ])
             lines.append(contentsOf: body())
             lines.append("end if")
@@ -537,7 +543,7 @@ actor TerminalSessionFocuser {
         if let usableSessionIdentifier = selector.sessionIdentifier {
             lines.append(contentsOf: [
                 "try",
-                "if (id of theSession as text) is \"\(usableSessionIdentifier)\" then"
+                "if (id of theSession as text) is \(Self.appleScriptStringLiteral(usableSessionIdentifier)) then"
             ])
             lines.append(contentsOf: body())
             lines.append(contentsOf: [
@@ -811,10 +817,62 @@ actor TerminalSessionFocuser {
         return rawValue
     }
 
-    private static func appleScriptStringLiteral(_ value: String) -> String {
-        let escaped = value
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
+    /// Returns `value` as a quoted AppleScript string literal.
+    ///
+    /// Every value that comes from a hook payload (tty, terminal or iTerm session
+    /// ids, workspace paths, title hints) reaches AppleScript source only through
+    /// this function. Hook payloads are untrusted: the hook socket accepts any local
+    /// writer and remote SSH hosts forward payloads unchanged. So the result must
+    /// never let the value end the literal and add script code.
+    ///
+    /// - Backslash and double quote are escaped.
+    /// - Control characters (C0, DEL, C1) and Unicode line/paragraph separators are
+    ///   dropped, so a value can never break the script onto a new line.
+    nonisolated static func appleScriptStringLiteral(_ value: String) -> String {
+        var escaped = ""
+        escaped.unicodeScalars.reserveCapacity(value.unicodeScalars.count + 2)
+        for scalar in value.unicodeScalars {
+            switch scalar {
+            case "\\":
+                escaped += "\\\\"
+            case "\"":
+                escaped += "\\\""
+            default:
+                if isDisallowedAppleScriptScalar(scalar) {
+                    continue
+                }
+                escaped.unicodeScalars.append(scalar)
+            }
+        }
         return "\"\(escaped)\""
     }
+
+    nonisolated private static func isDisallowedAppleScriptScalar(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x00...0x1F, 0x7F...0x9F, 0x2028, 0x2029:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Returns the short tty name (for example `ttys012`) when `tty` is a well-formed
+    /// terminal device name, and nil otherwise. A leading `/dev/` is accepted and
+    /// removed. Callers skip tty-based scripted focus when this returns nil.
+    nonisolated static func validatedTTYName(_ tty: String?) -> String? {
+        guard let trimmed = tty?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+
+        let shortName = trimmed.hasPrefix("/dev/") ? String(trimmed.dropFirst("/dev/".count)) : trimmed
+        guard shortName.range(of: ttyNamePattern, options: .regularExpression) != nil else {
+            return nil
+        }
+        return shortName
+    }
+
+    /// macOS pseudo-terminals are `ttysNNN`; `ttyNNN`-style and Linux `pts/N` names
+    /// are accepted too. Nothing else (quotes, spaces, `..`) can match.
+    nonisolated private static let ttyNamePattern = #"\A(?:tty[A-Za-z]{0,3}[0-9]{1,6}|pts/[0-9]{1,6})\z"#
 }

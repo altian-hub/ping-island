@@ -868,7 +868,10 @@ actor SessionLauncher {
             appName: appName
         ),
         profile.sessionFocusStrategy == .qoderChatHistory,
-        IDEExtensionInstaller.isInstalled(profile),
+        await MainActor.run(body: {
+            IDEExtensionInstaller.refreshOutdatedInstallationsIfNeeded()
+            return IDEExtensionInstaller.isInstalled(profile)
+        }),
         let url = IDEExtensionInstaller.makeURI(
             profile: profile,
             path: "/session",
@@ -909,8 +912,8 @@ actor SessionLauncher {
     }
 
     private func activateURL(_ string: String) async -> Bool {
-        guard let url = URL(string: string) else {
-            Self.logger.debug("activateURL failed to parse \(string, privacy: .public)")
+        guard let url = Self.safeLaunchURL(string) else {
+            Self.logger.debug("activateURL rejected or failed to parse \(string, privacy: .public)")
             return false
         }
 
@@ -978,14 +981,13 @@ actor SessionLauncher {
         )
 
         if profile?.prefersWorkspaceURLRouting == true,
-           let fallbackLaunchURL,
-           let url = URL(string: fallbackLaunchURL) {
+           let url = safeLaunchURL(fallbackLaunchURL) {
             let didOpenURL = await MainActor.run {
                 NSWorkspace.shared.open(url)
             }
 
             if didOpenURL {
-                Self.logger.debug("Routed IDE workspace via preferred URL \(fallbackLaunchURL, privacy: .public)")
+                Self.logger.debug("Routed IDE workspace via preferred URL \(url.absoluteString, privacy: .public)")
                 try? await Task.sleep(nanoseconds: Self.ideWindowRoutingDelayNanoseconds)
                 return true
             }
@@ -1010,7 +1012,7 @@ actor SessionLauncher {
         }
 
         guard let fallbackLaunchURL,
-              let url = URL(string: fallbackLaunchURL) else {
+              let url = safeLaunchURL(fallbackLaunchURL) else {
             return false
         }
 
@@ -1042,9 +1044,26 @@ actor SessionLauncher {
         return ordered
     }
 
+    /// Parses a launch URL that came from session metadata (hook payloads may set
+    /// `launch_url`). Hook payloads are untrusted, so `file:` URLs (which would open
+    /// or run local files and apps) and URLs without a scheme are rejected.
+    nonisolated static func safeLaunchURL(_ string: String?) -> URL? {
+        guard let trimmed = string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              !scheme.isEmpty,
+              scheme != "file" else {
+            return nil
+        }
+        return url
+    }
+
     private static func existingLocalWorkspacePath(_ workspacePath: String?) -> String? {
+        // Absolute paths only: the path is passed to /usr/bin/open as an argument,
+        // and a relative value such as "-a" would be read as an option.
         guard let workspacePath = workspacePath?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !workspacePath.isEmpty else {
+              workspacePath.hasPrefix("/") else {
             return nil
         }
 

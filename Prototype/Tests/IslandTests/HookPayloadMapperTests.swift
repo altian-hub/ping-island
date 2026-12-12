@@ -1122,3 +1122,28 @@ func copilotStdoutPayloadUsesPermissionDecisionAndModifiedArgs() throws {
     #expect(modifiedArgs["path"] == "/tmp/demo.swift")
     #expect(modifiedArgs["replace"] == "updated")
 }
+
+@Test
+func subagentStopIsNotTerminalButPlainStopIs() throws {
+    func status(for eventName: String) -> SessionStatusKind? {
+        let payload = """
+        {
+          "hook_event_name": "\(eventName)",
+          "session_id": "subagent-stop-1"
+        }
+        """.data(using: .utf8)!
+        return HookPayloadMapper.makeEnvelope(
+            source: .claude,
+            arguments: ["island-bridge", "--source", "claude"],
+            environment: ["PWD": "/tmp/demo"],
+            stdinData: payload
+        ).status?.kind
+    }
+
+    // A subagent finishing must not end the running parent session.
+    #expect(status(for: "SubagentStop") != .completed)
+    #expect(status(for: "subagentStop") != .completed)
+    // Plain Stop still ends the turn (the store relies on this).
+    #expect(status(for: "Stop") == .completed)
+    #expect(status(for: "SessionEnd") == .completed)
+}

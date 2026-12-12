@@ -156,9 +156,11 @@ class JSONLInterruptWatcher {
             self?.checkForInterrupt()
         }
 
-        newSource.setCancelHandler { [weak self] in
-            try? self?.fileHandle?.close()
-            self?.fileHandle = nil
+        // Close the handle this source was built on, not whatever `fileHandle`
+        // points at when the (asynchronous) cancel handler finally runs: a
+        // restart may already have installed a new handle by then.
+        newSource.setCancelHandler {
+            try? handle.close()
         }
 
         source = newSource
@@ -184,6 +186,11 @@ class JSONLInterruptWatcher {
             return
         }
 
+        if currentSize < lastOffset {
+            // The transcript was truncated or rewritten. Start over from the top,
+            // or every write would be ignored until it grew past the old size.
+            lastOffset = 0
+        }
         guard currentSize > lastOffset else { return }
 
         do {
@@ -253,12 +260,15 @@ class JSONLInterruptWatcher {
         if source != nil {
             logger.debug("Stopped watching: \(self.sessionId.prefix(8), privacy: .public)...")
         }
-        source?.cancel()
-        source = nil
-        if fileHandle != nil {
+        if let source {
+            // The source's cancel handler closes its file handle once the
+            // source is fully cancelled (closing it earlier is unsafe).
+            source.cancel()
+            self.source = nil
+        } else if fileHandle != nil {
             try? fileHandle?.close()
-            fileHandle = nil
         }
+        fileHandle = nil
     }
 
     private func scheduleRetry() {

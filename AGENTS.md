@@ -65,6 +65,10 @@ This file is a routing layer for coding agents working in this repo. Keep it sho
   - `PingIsland/Services/State/SessionStore.swift`
   - the affected UI under `PingIsland/UI/`
 - If you change provider/client detection or click-through behavior, trace through `HookSocketServer`, `SessionStore`, `SessionState`, `SessionLauncher`, and the session list / hover UI so labels and launch targets stay in sync.
+- Hook/config file writes go through `HookInstaller.updateConfigurationFile`: an existing file that can't be read or parsed is never rewritten, writes are atomic (temp + rename, symlinks followed), and the first change keeps a one-time `<file>.ping-island.bak`. Remote configs use the same rules over SSH. Only Island's own nested hook entries are ever removed from a matcher group.
+- Anything from a hook payload that reaches AppleScript must go through `TerminalSessionFocuser.appleScriptStringLiteral`; tty values must pass `validatedTTYName`.
+- Bridge debug logs (`~/.ping-island-debug/`) are off by default; opt in with `bridge-debug-policy.json` or `PING_ISLAND_BRIDGE_DEBUG_LOG=1`.
+- `CodexAppServerMonitor.receiveLoop` must never await a reply itself (it is the only reader); start such calls in a separate Task. `CodexRolloutParser` is tail-incremental; evict it on archive.
 - If you add a Claude-compatible hook client, start in `PingIsland/Models/ClientProfile.swift` and wire any truly client-specific behavior from there before adding new ad-hoc switches elsewhere.
   - Gemini CLI hooks are managed through `~/.gemini/settings.json`; its `BeforeTool` / `AfterTool` matchers are regex-based, so use `.*` rather than Claude-style `*`.
   - OpenClaw hooks are managed as a generated internal hook directory under `~/.openclaw/hooks/<hook-name>/` and require the paired enablement entry in `~/.openclaw/openclaw.json`; treat it as a directory-discovery integration, not a JSON hook list.
@@ -74,6 +78,9 @@ This file is a routing layer for coding agents working in this repo. Keep it sho
   - `QoderWork` should not be added to `ideExtensionProfiles` unless it actually ships VS Code-compatible extension support in the future.
 - If you change how sessions are associated across relaunches or between hook/app-server ingress paths, inspect both `SessionStore` and `SessionAssociationStore` so cached client metadata stays compatible.
 - If you change session lifecycle or transitions, start in `SessionStore`. Avoid ad-hoc state mutation elsewhere.
+  - `SubagentStop` is non-terminal (bridge maps it to active/processing); only `Stop` / `SessionEnd` end a session.
+  - File syncs promote a session to `.processing` only for messages newer than `SessionState.lastPhaseEventAt`, and never for interrupted blocks, so a late sync can't undo a Stop or an Esc.
+  - `SessionStore` must not hold a session copy across an `await`: do async lookups first, then re-read `sessions[id]` and mutate without suspending.
   - Current rule: provider-originated end events should preserve the session in `.ended` so it stays visible in the list; only explicit user archive/removal should delete it from `SessionStore`.
   - Primary list rule: sessions with no new activity for 30 minutes should auto-hide from the primary list until fresh hook/file/app-server activity updates `lastActivity`; sessions that need manual attention should stay visible.
 - If you change notch sizing, opening behavior, or visibility, inspect both `NotchViewModel` and `NotchView`.

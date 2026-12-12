@@ -1716,6 +1716,12 @@ actor SessionStore {
                 cwd: archivedSession.cwd,
                 explicitFilePath: archivedSession.clientInfo.sessionFilePath
             )
+            if archivedSession.provider == .codex {
+                if let path = archivedSession.clientInfo.sessionFilePath, !path.isEmpty {
+                    await CodexRolloutParser.shared.evict(path: path)
+                }
+                await CodexRolloutParser.shared.evict(threadId: resolvedSessionId)
+            }
         }
         for child in linkedChildren {
             await ConversationParser.shared.evictState(

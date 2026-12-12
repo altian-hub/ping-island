@@ -8,9 +8,9 @@
 import Foundation
 import os
 
-private let logger = Logger(subsystem: "com.wudanwu.pingisland", category: "HookInstaller")
+nonisolated private let logger = Logger(subsystem: "com.wudanwu.pingisland", category: "HookInstaller")
 
-private enum HookConfigParser {
+nonisolated private enum HookConfigParser {
     static func parseJSONObject(from data: Data) -> [String: Any]? {
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             return json
@@ -160,7 +160,7 @@ struct HookInstaller {
     private static let supportDirectoryName = ".ping-island"
     private static let bridgeLauncherName = "ping-island-bridge"
     private static let statusLineScriptName = "island-statusline"
-    private static let bridgeBinaryName = "PingIslandBridge"
+    nonisolated private static let bridgeBinaryName = "PingIslandBridge"
     private static let legacyBridgeBinaryName = "IslandBridge"
 
     private static var defaultPreferredTargets: Set<String> {
@@ -423,13 +423,9 @@ struct HookInstaller {
             return
         }
 
-        let existingData = try? Data(contentsOf: url)
-        let data = updatedInternalHookConfigurationData(
-            existingData: existingData,
-            entryName: entryName,
-            installing: enabled
-        )
-        writeData(data, to: url)
+        updateConfigurationFile(at: url) { json in
+            updatedInternalHookConfigurationObject(json, entryName: entryName, installing: enabled)
+        }
     }
 
     private static func setManagedPluginEnabled(
@@ -444,15 +440,15 @@ struct HookInstaller {
             return
         }
 
-        let existingData = try? Data(contentsOf: url)
-        let data = updatedConfigurationData(
-            existingData: existingData,
-            profile: profile,
-            customCommand: "",
-            installing: enabled,
-            pluginURL: pluginURL
-        )
-        writeData(data, to: url)
+        updateConfigurationFile(at: url) { json in
+            updatedConfigurationObject(
+                json,
+                profile: profile,
+                customCommand: "",
+                installing: enabled,
+                pluginURL: pluginURL
+            )
+        }
     }
 
     private static func removeLegacyClaudeScriptIfNeeded() {
@@ -482,32 +478,9 @@ struct HookInstaller {
     }
 
     private static func removeManagedHooks(at url: URL) {
-        guard let data = try? Data(contentsOf: url),
-              var json = HookConfigParser.parseJSONObject(from: data),
-              var hooks = json["hooks"] as? [String: Any] else {
-            return
+        updateConfigurationFile(at: url, createIfMissing: false) { json in
+            removingIslandManagedHooks(fromConfiguration: json)
         }
-
-        for (event, value) in hooks {
-            if var entries = value as? [[String: Any]] {
-                entries.removeAll { entry in
-                    isIslandManagedHookEntry(entry)
-                }
-
-                if entries.isEmpty {
-                    hooks.removeValue(forKey: event)
-                } else {
-                    hooks[event] = entries
-                }
-            }
-        }
-
-        if hooks.isEmpty {
-            json.removeValue(forKey: "hooks")
-        } else {
-            json["hooks"] = hooks
-        }
-        writeJSONObject(json, to: url)
     }
 
     private static func installBridgeLauncherIfNeeded() {
@@ -631,56 +604,128 @@ struct HookInstaller {
         )
     }
 
-    private static func normalizedHookEntries(
+    private nonisolated static func normalizedHookEntries(
         _ existingEntries: [[String: Any]]?,
         preferred: [[String: Any]]
     ) -> [[String: Any]] {
-        let preservedEntries = (existingEntries ?? []).filter { !isIslandManagedHookEntry($0) }
+        let preservedEntries = removingIslandManagedHookEntries(existingEntries ?? [])
 
         return preservedEntries + preferred
     }
 
-    private static func updateHooks(at url: URL, profile: ManagedHookClientProfile) {
-        var json: [String: Any] = [:]
-        if let data = try? Data(contentsOf: url),
-           let existing = HookConfigParser.parseJSONObject(from: data) {
-            json = existing
+    /// Removes Island-managed hooks from one event's entry list.
+    ///
+    /// A flat entry (Copilot style, with its own command) is dropped when its
+    /// command is Island's. A matcher group keeps every nested hook that is not
+    /// Island's. The group is dropped only when Island's hooks were its only
+    /// hooks, so user hooks that share a group with Island's hook survive.
+    nonisolated static func removingIslandManagedHookEntries(
+        _ entries: [[String: Any]]
+    ) -> [[String: Any]] {
+        entries.compactMap { entry -> [String: Any]? in
+            if let command = hookCommandString(from: entry) {
+                return isIslandManagedHookCommand(command) ? nil : entry
+            }
+
+            guard let nestedHooks = entry["hooks"] as? [[String: Any]] else {
+                return entry
+            }
+
+            let remainingHooks = nestedHooks.filter { hook in
+                guard let command = hookCommandString(from: hook) else { return true }
+                return !isIslandManagedHookCommand(command)
+            }
+
+            if remainingHooks.count == nestedHooks.count {
+                return entry
+            }
+            if remainingHooks.isEmpty {
+                return nil
+            }
+
+            var updatedEntry = entry
+            updatedEntry["hooks"] = remainingHooks
+            return updatedEntry
+        }
+    }
+
+    /// Removes Island-managed hooks from every event in a `hooks` dictionary.
+    /// An event whose list becomes empty because of the removal is deleted.
+    nonisolated static func removingIslandManagedHooks(
+        fromHooks hooks: [String: Any]
+    ) -> [String: Any] {
+        var result = hooks
+        for (event, value) in hooks {
+            guard let entries = value as? [[String: Any]] else { continue }
+            let filtered = removingIslandManagedHookEntries(entries)
+            if filtered.isEmpty && !entries.isEmpty {
+                result.removeValue(forKey: event)
+            } else {
+                result[event] = filtered
+            }
+        }
+        return result
+    }
+
+    /// Returns `json` with Island-managed hooks removed. The `hooks` key is
+    /// removed when no events remain.
+    nonisolated static func removingIslandManagedHooks(
+        fromConfiguration json: [String: Any]
+    ) -> [String: Any] {
+        guard let hooks = json["hooks"] as? [String: Any] else {
+            return json
         }
 
+        var result = json
+        let filteredHooks = removingIslandManagedHooks(fromHooks: hooks)
+        if filteredHooks.isEmpty {
+            result.removeValue(forKey: "hooks")
+        } else {
+            result["hooks"] = filteredHooks
+        }
+        return result
+    }
+
+    private static func updateHooks(at url: URL, profile: ManagedHookClientProfile) {
         if profile.brand == .copilot {
             // GitHub Copilot expects flat command entries and does not include the
             // hook event name in stdin, so we bind the event explicitly here.
-            json["version"] = 1
-            var hooks = json["hooks"] as? [String: Any] ?? [:]
-            for event in profile.events {
-                let command = bridgeCommand(
-                    source: profile.bridgeSource,
-                    extraArguments: profile.bridgeExtraArguments + ["--event", event.name]
-                )
-                let existingEvent = hooks[event.name] as? [[String: Any]]
-                hooks[event.name] = normalizedHookEntries(
-                    existingEvent,
-                    preferred: makeCopilotHookEntries(command: command, event: event)
-                )
+            updateConfigurationFile(at: url) { existing in
+                var json = existing
+                json["version"] = 1
+                var hooks = json["hooks"] as? [String: Any] ?? [:]
+                for event in profile.events {
+                    let command = bridgeCommand(
+                        source: profile.bridgeSource,
+                        extraArguments: profile.bridgeExtraArguments + ["--event", event.name]
+                    )
+                    let existingEvent = hooks[event.name] as? [[String: Any]]
+                    hooks[event.name] = normalizedHookEntries(
+                        existingEvent,
+                        preferred: makeCopilotHookEntries(command: command, event: event)
+                    )
+                }
+                json["hooks"] = hooks
+                return json
             }
-            json["hooks"] = hooks
-            writeJSONObject(json, to: url)
             return
         }
 
         let command = bridgeCommand(source: profile.bridgeSource, extraArguments: profile.bridgeExtraArguments)
 
-        var hooks = json["hooks"] as? [String: Any] ?? [:]
-        for event in profile.events {
-            let existingEvent = hooks[event.name] as? [[String: Any]]
-            hooks[event.name] = normalizedHookEntries(
-                existingEvent,
-                preferred: makeHookEntries(command: command, event: event)
-            )
+        updateConfigurationFile(at: url) { existing in
+            var json = existing
+            var hooks = json["hooks"] as? [String: Any] ?? [:]
+            for event in profile.events {
+                let existingEvent = hooks[event.name] as? [[String: Any]]
+                hooks[event.name] = normalizedHookEntries(
+                    existingEvent,
+                    preferred: makeHookEntries(command: command, event: event)
+                )
+            }
+            json["hooks"] = hooks
+            return json
         }
-
-        json["hooks"] = hooks
-        writeJSONObject(json, to: url)
     }
 
     private static func writeManagedPlugin(at url: URL, profile: ManagedHookClientProfile) {
@@ -750,7 +795,7 @@ struct HookInstaller {
         }
     }
 
-    private static func makeHookEntries(command: String, event: HookInstallEventDescriptor) -> [[String: Any]] {
+    private nonisolated static func makeHookEntries(command: String, event: HookInstallEventDescriptor) -> [[String: Any]] {
         var hookCommand: [String: Any] = [
             "type": "command",
             "command": command
@@ -842,7 +887,7 @@ struct HookInstaller {
         return false
     }
 
-    private static func hookCommandString(from entry: [String: Any]) -> String? {
+    private nonisolated static func hookCommandString(from entry: [String: Any]) -> String? {
         let candidates = [
             entry["command"] as? String,
             entry["bash"] as? String,
@@ -854,7 +899,7 @@ struct HookInstaller {
         }.first
     }
 
-    private static func isIslandManagedHookCommand(_ command: String) -> Bool {
+    private nonisolated static func isIslandManagedHookCommand(_ command: String) -> Bool {
         let normalized = command.lowercased()
         return normalized.contains("island-state.py")
             || normalized.contains("/.ping-island/bin/ping-island-bridge")
@@ -1814,17 +1859,39 @@ struct HookInstaller {
         return components.joined(separator: " ")
     }
 
+    /// Returns the updated activation config for an internal hook entry.
+    ///
+    /// When `existingData` holds content that is not a JSON object, the data
+    /// comes back unchanged, so a caller that writes the result does not
+    /// destroy the user's file. Callers that must tell the difference should
+    /// check `isUnmodifiableConfiguration(_:)` first.
     nonisolated static func updatedInternalHookConfigurationData(
         existingData: Data?,
         entryName: String,
         installing: Bool
     ) -> Data {
-        var json: [String: Any] = [:]
-        if let existingData,
-           let existing = HookConfigParser.parseJSONObject(from: existingData) {
+        let json: [String: Any]
+        switch parseConfigurationContents(existingData) {
+        case .absent:
+            json = [:]
+        case .object(let existing):
             json = existing
+        case .invalid:
+            logger.error("Refusing to rewrite an activation config that is not valid JSON")
+            return existingData ?? Data()
         }
 
+        return serializedConfiguration(
+            updatedInternalHookConfigurationObject(json, entryName: entryName, installing: installing)
+        )
+    }
+
+    nonisolated static func updatedInternalHookConfigurationObject(
+        _ existing: [String: Any],
+        entryName: String,
+        installing: Bool
+    ) -> [String: Any] {
+        var json = existing
         var hooks = json["hooks"] as? [String: Any] ?? [:]
         var internalHooks = hooks["internal"] as? [String: Any] ?? [:]
         var entries = internalHooks["entries"] as? [String: Any] ?? [:]
@@ -1841,10 +1908,7 @@ struct HookInstaller {
         hooks["internal"] = internalHooks
         json["hooks"] = hooks
 
-        return (try? JSONSerialization.data(
-            withJSONObject: json,
-            options: [.prettyPrinted, .sortedKeys]
-        )) ?? Data("{}".utf8)
+        return json
     }
 
     nonisolated static func isInternalHookEnabled(
@@ -1864,6 +1928,17 @@ struct HookInstaller {
         return enabled
     }
 
+    /// Returns the updated hook or plugin config for `profile`.
+    ///
+    /// When `existingData` holds content that is not a JSON object, the data
+    /// comes back unchanged, so a caller that writes the result does not
+    /// destroy the user's file. Callers that must tell the difference should
+    /// check `isUnmodifiableConfiguration(_:)` first.
+    ///
+    /// `removingCommandPrefixes` is kept for API compatibility only. No
+    /// production path passes it: deleting user hooks by command prefix (for
+    /// example every `/Users/...` command) destroyed legitimate user hooks.
+    /// Island's own entries are found by `removingIslandManagedHookEntries`.
     nonisolated static func updatedConfigurationData(
         existingData: Data?,
         profile: ManagedHookClientProfile,
@@ -1872,11 +1947,38 @@ struct HookInstaller {
         removingCommandPrefixes: [String] = [],
         pluginURL: URL? = nil
     ) -> Data {
-        var json: [String: Any] = [:]
-        if let existingData,
-           let existing = HookConfigParser.parseJSONObject(from: existingData) {
+        let json: [String: Any]
+        switch parseConfigurationContents(existingData) {
+        case .absent:
+            json = [:]
+        case .object(let existing):
             json = existing
+        case .invalid:
+            logger.error("Refusing to rewrite a hook config that is not valid JSON (profile=\(profile.id, privacy: .public))")
+            return existingData ?? Data()
         }
+
+        return serializedConfiguration(
+            updatedConfigurationObject(
+                json,
+                profile: profile,
+                customCommand: customCommand,
+                installing: installing,
+                removingCommandPrefixes: removingCommandPrefixes,
+                pluginURL: pluginURL
+            )
+        )
+    }
+
+    nonisolated static func updatedConfigurationObject(
+        _ existing: [String: Any],
+        profile: ManagedHookClientProfile,
+        customCommand: String,
+        installing: Bool,
+        removingCommandPrefixes: [String] = [],
+        pluginURL: URL? = nil
+    ) -> [String: Any] {
+        var json = existing
 
         switch profile.installationKind {
         case .jsonHooks:
@@ -1893,17 +1995,7 @@ struct HookInstaller {
                     )
                 }
             } else {
-                for (event, value) in hooks {
-                    guard var entries = value as? [[String: Any]] else { continue }
-                    entries.removeAll { entry in
-                        isIslandManagedHookEntry(entry)
-                    }
-                    if entries.isEmpty {
-                        hooks.removeValue(forKey: event)
-                    } else {
-                        hooks[event] = entries
-                    }
-                }
+                hooks = removingIslandManagedHooks(fromHooks: hooks)
             }
 
             if hooks.isEmpty {
@@ -1932,14 +2024,11 @@ struct HookInstaller {
             break
         }
 
-        let data = (try? JSONSerialization.data(
-            withJSONObject: json,
-            options: [.prettyPrinted, .sortedKeys]
-        )) ?? Data("{}".utf8)
-        return data
+        return json
     }
 
-    private static func sanitizedHookEntries(
+    /// Test-only compatibility path; see `updatedConfigurationData`.
+    private nonisolated static func sanitizedHookEntries(
         _ entries: [[String: Any]]?,
         removingCommandPrefixes: [String]
     ) -> [[String: Any]]? {
@@ -1949,7 +2038,7 @@ struct HookInstaller {
         }
     }
 
-    private static func entryContainsCommand(
+    private nonisolated static func entryContainsCommand(
         _ entry: [String: Any],
         withPrefixes prefixes: [String]
     ) -> Bool {
@@ -1967,26 +2056,188 @@ struct HookInstaller {
         return false
     }
 
-    private static func writeJSONObject(_ json: [String: Any], to url: URL) {
-        try? FileManager.default.createDirectory(
-            at: url.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
+    // MARK: - Safe config file updates
 
-        if let data = try? JSONSerialization.data(
-            withJSONObject: json,
-            options: [.prettyPrinted, .sortedKeys]
-        ) {
-            try? data.write(to: url)
+    /// What a config file holds before Island changes it.
+    enum ConfigurationContents {
+        /// No file, or a file with only whitespace.
+        case absent
+        /// A JSON object (comments and trailing commas are tolerated).
+        case object([String: Any])
+        /// Content that is not a JSON object. Island must not rewrite it.
+        case invalid
+    }
+
+    enum ConfigurationFileUpdateOutcome: Equatable {
+        case written
+        case unchanged
+        case skippedUnreadable
+        case skippedInvalidJSON
+        case writeFailed
+    }
+
+    /// Suffix of the one-time backup Island keeps before it first changes a
+    /// user config file, for example `settings.json.ping-island.bak`.
+    nonisolated static let configurationBackupSuffix = ".ping-island.bak"
+
+    nonisolated static func parseConfigurationContents(_ data: Data?) -> ConfigurationContents {
+        guard let data, !isBlankConfiguration(data) else {
+            return .absent
+        }
+        if let json = HookConfigParser.parseJSONObject(from: data) {
+            return .object(json)
+        }
+        return .invalid
+    }
+
+    /// True when `data` has content that Island cannot parse as a JSON
+    /// object. Island must not modify such a file.
+    nonisolated static func isUnmodifiableConfiguration(_ data: Data?) -> Bool {
+        if case .invalid = parseConfigurationContents(data) {
+            return true
+        }
+        return false
+    }
+
+    /// True when writing `updated` over `existing` would not change the
+    /// config's meaning. Formatting differences are ignored.
+    nonisolated static func configurationContentsEquivalent(_ existing: Data?, _ updated: Data) -> Bool {
+        switch (parseConfigurationContents(existing), parseConfigurationContents(updated)) {
+        case (.object(let lhs), .object(let rhs)):
+            return NSDictionary(dictionary: lhs).isEqual(to: rhs)
+        case (.absent, .absent):
+            return true
+        default:
+            return false
         }
     }
 
-    private static func writeData(_ data: Data, to url: URL) {
-        try? FileManager.default.createDirectory(
-            at: url.deletingLastPathComponent(),
-            withIntermediateDirectories: true
+    nonisolated static func serializedConfiguration(_ json: [String: Any]) -> Data {
+        (try? JSONSerialization.data(
+            withJSONObject: json,
+            options: [.prettyPrinted, .sortedKeys]
+        )) ?? Data("{}".utf8)
+    }
+
+    private nonisolated static func isBlankConfiguration(_ data: Data) -> Bool {
+        guard let string = String(data: data, encoding: .utf8) else {
+            return false
+        }
+        return string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Reads the JSON config at `url`, applies `transform`, and writes the
+    /// result only when it differs from what is on disk.
+    ///
+    /// - A file that exists but cannot be read, or that has content that is
+    ///   not a JSON object, is left untouched (logged and skipped).
+    /// - Before the first change to a file with content, Island copies the old
+    ///   bytes to `<file>.ping-island.bak` once and never overwrites that copy.
+    /// - The new content is written to a temporary file in the same directory
+    ///   and then renamed over the target, so a crash cannot leave a partial
+    ///   file. A symlinked config is updated at its resolved target.
+    @discardableResult
+    nonisolated static func updateConfigurationFile(
+        at url: URL,
+        createIfMissing: Bool = true,
+        transform: ([String: Any]) -> [String: Any]
+    ) -> ConfigurationFileUpdateOutcome {
+        let fileManager = FileManager.default
+        let destination = url.resolvingSymlinksInPath()
+
+        var existingData: Data?
+        if fileManager.fileExists(atPath: destination.path) {
+            do {
+                existingData = try Data(contentsOf: destination)
+            } catch {
+                logger.error(
+                    "Skipping config update: cannot read \(destination.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                )
+                return .skippedUnreadable
+            }
+        } else if !createIfMissing {
+            return .unchanged
+        }
+
+        let original: [String: Any]
+        switch parseConfigurationContents(existingData) {
+        case .absent:
+            original = [:]
+        case .object(let json):
+            original = json
+        case .invalid:
+            logger.error(
+                "Skipping config update: \(destination.path, privacy: .public) is not valid JSON. Ping Island left the file unchanged."
+            )
+            return .skippedInvalidJSON
+        }
+
+        let updated = transform(original)
+        if NSDictionary(dictionary: original).isEqual(to: updated) {
+            return .unchanged
+        }
+
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: updated,
+            options: [.prettyPrinted, .sortedKeys]
+        ) else {
+            logger.error("Skipping config update: cannot serialize JSON for \(destination.path, privacy: .public)")
+            return .writeFailed
+        }
+
+        do {
+            try fileManager.createDirectory(
+                at: destination.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            if let existingData, !isBlankConfiguration(existingData) {
+                try backUpConfigurationOnce(existingData, for: destination)
+            }
+            try replaceFileAtomically(at: destination, with: data)
+            return .written
+        } catch {
+            logger.error(
+                "Config update failed for \(destination.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
+            )
+            return .writeFailed
+        }
+    }
+
+    private nonisolated static func backUpConfigurationOnce(_ data: Data, for url: URL) throws {
+        let backupURL = URL(fileURLWithPath: url.path + configurationBackupSuffix)
+        guard !FileManager.default.fileExists(atPath: backupURL.path) else {
+            return
+        }
+        try replaceFileAtomically(at: backupURL, with: data)
+        logger.notice("Saved one-time backup of \(url.path, privacy: .public) to \(backupURL.path, privacy: .public)")
+    }
+
+    /// Writes `data` to a temporary file next to `url`, then renames it over
+    /// `url`. Keeps the old file's POSIX permissions when there is one.
+    private nonisolated static func replaceFileAtomically(at url: URL, with data: Data) throws {
+        let fileManager = FileManager.default
+        let directory = url.deletingLastPathComponent()
+        let tempURL = directory.appendingPathComponent(
+            ".\(url.lastPathComponent).ping-island-tmp-\(UUID().uuidString)"
         )
-        try? data.write(to: url, options: .atomic)
+
+        let existingPermissions = (try? fileManager.attributesOfItem(atPath: url.path))?[.posixPermissions]
+
+        do {
+            try data.write(to: tempURL)
+            if let existingPermissions {
+                try? fileManager.setAttributes([.posixPermissions: existingPermissions], ofItemAtPath: tempURL.path)
+            }
+            guard rename(tempURL.path, url.path) == 0 else {
+                throw CocoaError(.fileWriteUnknown, userInfo: [
+                    NSFilePathErrorKey: url.path,
+                    NSUnderlyingErrorKey: POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                ])
+            }
+        } catch {
+            try? fileManager.removeItem(at: tempURL)
+            throw error
+        }
     }
 
     private static func customInstallationURL(for profile: ManagedHookClientProfile, baseDirectory: URL) -> URL {
@@ -2071,7 +2322,7 @@ struct HookInstaller {
         return plugins.contains { pluginEntry($0, matches: pluginSpecifier, pluginPath: pluginPath) }
     }
 
-    private static func pluginEntry(_ entry: Any, matches pluginSpecifier: String, pluginPath: String) -> Bool {
+    private nonisolated static func pluginEntry(_ entry: Any, matches pluginSpecifier: String, pluginPath: String) -> Bool {
         if let string = entry as? String {
             return normalizedPluginLocation(string) == normalizedPluginLocation(pluginSpecifier)
                 || normalizedPluginLocation(string) == normalizedPluginLocation(pluginPath)
@@ -2086,7 +2337,7 @@ struct HookInstaller {
         return false
     }
 
-    private static func normalizedPluginLocation(_ value: String) -> String {
+    private nonisolated static func normalizedPluginLocation(_ value: String) -> String {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if let url = URL(string: trimmed), url.isFileURL {
             return url.standardizedFileURL.path

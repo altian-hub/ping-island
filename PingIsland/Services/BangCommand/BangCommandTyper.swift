@@ -12,7 +12,9 @@
 //  Targets, in order:
 //  - tmux pane id from the bridge (`TMUX_PANE`): `tmux [-S socket] send-keys`.
 //  - Ghostty: the single terminal whose working directory is the session cwd,
-//    via Ghostty's AppleScript `send key` / `input text`. No focus change.
+//    via Ghostty's AppleScript `input text` / `send key "enter"`. No focus change.
+//    (`send key` carries no text, so Shift+digit1 inserts nothing; `!` must go
+//    through `input text`.)
 //    Ghostty does not expose a terminal's tty, so >1 match → refuse.
 //  - iTerm2: the session whose `tty` is the session tty, `write text`. No focus change.
 //  - Terminal.app: the tab whose `tty` matches is selected and brought front,
@@ -230,7 +232,7 @@ enum BangCommandTyper {
 
         let target = "(first terminal whose id is \(appleScriptLiteral(id)))"
         let bang = """
-        tell application id "\(BangCommandTarget.ghosttyBundle)" to send key "digit1" modifiers "shift" to \(target)
+        tell application id "\(BangCommandTarget.ghosttyBundle)" to input text "!" to \(target)
         return "ok"
         """
         guard runAppleScript(bang) == "ok" else { return .failure(.scriptFailed) }

@@ -230,7 +230,7 @@ enum BangCommandTyper {
 
         let target = "(first terminal whose id is \(appleScriptLiteral(id)))"
         let bang = """
-        tell application id "\(BangCommandTarget.ghosttyBundle)" to send key "digit_1" modifiers "shift" to \(target)
+        tell application id "\(BangCommandTarget.ghosttyBundle)" to send key "digit1" modifiers "shift" to \(target)
         return "ok"
         """
         guard runAppleScript(bang) == "ok" else { return .failure(.scriptFailed) }

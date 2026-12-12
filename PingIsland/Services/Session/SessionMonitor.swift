@@ -89,9 +89,20 @@ class SessionMonitor: ObservableObject {
 
     // MARK: - Monitoring Lifecycle
 
+    /// Whether process-global ingestion (hook socket, remote connectors, Codex app
+    /// server) has been started. Each surface (notch, floating buddy, mini) owns its
+    /// own `SessionMonitor`, but they all share one ingestion pipeline. It starts
+    /// once for the app's lifetime and is never stopped by a surface switch, because
+    /// stopping `HookSocketServer` closes every held permission socket without an
+    /// answer and the pending prompts are lost.
+    private(set) static var isGlobalIngestionRunning = false
+
     func startMonitoring() {
         guard !hasStarted else { return }
         hasStarted = true
+
+        guard !Self.isGlobalIngestionRunning else { return }
+        Self.isGlobalIngestionRunning = true
 
         let handleHookEvent: @Sendable (HookEvent) -> Void = { event in
             Task {
@@ -228,20 +239,51 @@ class SessionMonitor: ObservableObject {
         )
     }
 
+    /// Releases this monitor's own work (usage refresh). It does NOT stop the
+    /// process-global ingestion pipeline: other surfaces still depend on it, and
+    /// stopping the hook socket would drop held permission requests unanswered.
     func stopMonitoring() {
         hasStarted = false
         usageRefreshTask?.cancel()
         usageRefreshTask = nil
-        HookSocketServer.shared.stop()
-        RemoteConnectorManager.shared.stop()
-        Task {
-            await CodexAppServerMonitor.shared.stop()
-        }
     }
 
     // MARK: - Permission Handling
 
-    func approvePermission(sessionId: String, forSession: Bool = false) {
+    /// Resolves which permission a UI click should answer.
+    ///
+    /// - When `requestedToolUseId` is nil (legacy callers), the session's current
+    ///   `activePermission` is used.
+    /// - When it is set, only that exact permission is answered: either it is still
+    ///   the active one, or its tool row is still `.waitingForApproval`. Otherwise the
+    ///   click was aimed at a prompt that is no longer pending (for example a newer
+    ///   PermissionRequest from a parallel subagent in the same session replaced it),
+    ///   so it returns nil and the click is dropped instead of answering another prompt.
+    nonisolated static func resolvePermissionTarget(
+        in session: SessionState,
+        requestedToolUseId: String?
+    ) -> String? {
+        guard let requestedToolUseId, !requestedToolUseId.isEmpty else {
+            guard let active = session.activePermission?.toolUseId, !active.isEmpty else { return nil }
+            return active
+        }
+
+        if session.activePermission?.toolUseId == requestedToolUseId {
+            return requestedToolUseId
+        }
+
+        let stillWaiting = session.chatItems.contains { item in
+            guard item.id == requestedToolUseId,
+                  case .toolCall(let tool) = item.type else { return false }
+            return tool.status == .waitingForApproval
+        }
+        return stillWaiting ? requestedToolUseId : nil
+    }
+
+    /// - Parameter toolUseId: the toolUseId of the permission the user saw when they
+    ///   clicked. Pass it from every UI caller; a stale click is then dropped rather than
+    ///   answering a newer permission. Nil keeps the legacy "answer whatever is active".
+    func approvePermission(sessionId: String, toolUseId: String? = nil, forSession: Bool = false) {
         Task {
             guard let session = await SessionStore.shared.session(for: sessionId) else {
                 return
@@ -253,7 +295,10 @@ class SessionMonitor: ObservableObject {
                 return
             }
 
-            guard let permission = session.activePermission else { return }
+            guard let targetToolUseId = Self.resolvePermissionTarget(
+                in: session,
+                requestedToolUseId: toolUseId
+            ) else { return }
 
             if forSession, session.scopedApprovalAction == .autoApprove {
                 await SessionStore.shared.process(
@@ -261,40 +306,40 @@ class SessionMonitor: ObservableObject {
                 )
                 if session.ingress == .remoteBridge {
                     RemoteConnectorManager.shared.respondToPermission(
-                        toolUseId: permission.toolUseId,
+                        toolUseId: targetToolUseId,
                         decision: "approveForSession"
                     )
                 } else {
                     HookSocketServer.shared.respondToPermission(
-                        toolUseId: permission.toolUseId,
+                        toolUseId: targetToolUseId,
                         decision: "approveForSession"
                     )
                 }
                 await SessionStore.shared.process(
-                    .permissionApproved(sessionId: sessionId, toolUseId: permission.toolUseId)
+                    .permissionApproved(sessionId: sessionId, toolUseId: targetToolUseId)
                 )
                 return
             }
 
             if session.ingress == .remoteBridge {
                 RemoteConnectorManager.shared.respondToPermission(
-                    toolUseId: permission.toolUseId,
+                    toolUseId: targetToolUseId,
                     decision: "allow"
                 )
             } else {
                 HookSocketServer.shared.respondToPermission(
-                    toolUseId: permission.toolUseId,
+                    toolUseId: targetToolUseId,
                     decision: "allow"
                 )
             }
 
             await SessionStore.shared.process(
-                .permissionApproved(sessionId: sessionId, toolUseId: permission.toolUseId)
+                .permissionApproved(sessionId: sessionId, toolUseId: targetToolUseId)
             )
         }
     }
 
-    func denyPermission(sessionId: String, reason: String?) {
+    func denyPermission(sessionId: String, toolUseId: String? = nil, reason: String?) {
         Task {
             guard let session = await SessionStore.shared.session(for: sessionId) else {
                 return
@@ -306,24 +351,27 @@ class SessionMonitor: ObservableObject {
                 return
             }
 
-            guard let permission = session.activePermission else { return }
+            guard let targetToolUseId = Self.resolvePermissionTarget(
+                in: session,
+                requestedToolUseId: toolUseId
+            ) else { return }
 
             if session.ingress == .remoteBridge {
                 RemoteConnectorManager.shared.respondToPermission(
-                    toolUseId: permission.toolUseId,
+                    toolUseId: targetToolUseId,
                     decision: "deny",
                     reason: reason
                 )
             } else {
                 HookSocketServer.shared.respondToPermission(
-                    toolUseId: permission.toolUseId,
+                    toolUseId: targetToolUseId,
                     decision: "deny",
                     reason: reason
                 )
             }
 
             await SessionStore.shared.process(
-                .permissionDenied(sessionId: sessionId, toolUseId: permission.toolUseId, reason: reason)
+                .permissionDenied(sessionId: sessionId, toolUseId: targetToolUseId, reason: reason)
             )
         }
     }

@@ -123,21 +123,32 @@ struct CodexSessionView: View {
     private func approvalButtons(_ intervention: SessionIntervention) -> some View {
         HStack(spacing: 8) {
             Button("Allow Once") {
-                sessionMonitor.approvePermission(sessionId: session.sessionId)
+                sessionMonitor.approvePermission(
+                    sessionId: session.sessionId,
+                    toolUseId: session.activePermission?.toolUseId
+                )
                 viewModel.exitChat()
             }
             .buttonStyle(CodexCapsuleButtonStyle(background: Color.white.opacity(0.9), foreground: .black))
 
             if intervention.supportsSessionScope {
                 Button(AppLocalization.string("Allow Session")) {
-                    sessionMonitor.approvePermission(sessionId: session.sessionId, forSession: true)
+                    sessionMonitor.approvePermission(
+                        sessionId: session.sessionId,
+                        toolUseId: session.activePermission?.toolUseId,
+                        forSession: true
+                    )
                     viewModel.exitChat()
                 }
                 .buttonStyle(CodexCapsuleButtonStyle(background: TerminalColors.blue.opacity(0.28)))
             }
 
             Button("Deny") {
-                sessionMonitor.denyPermission(sessionId: session.sessionId, reason: nil)
+                sessionMonitor.denyPermission(
+                    sessionId: session.sessionId,
+                    toolUseId: session.activePermission?.toolUseId,
+                    reason: nil
+                )
                 viewModel.exitChat()
             }
             .buttonStyle(CodexCapsuleButtonStyle(background: Color.white.opacity(0.1)))

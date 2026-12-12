@@ -88,14 +88,22 @@ struct MiniPromptView: View {
 
             HStack(spacing: 8) {
                 Button("Deny") {
-                    sessionMonitor.denyPermission(sessionId: session.sessionId, reason: nil)
+                    sessionMonitor.denyPermission(
+                        sessionId: session.sessionId,
+                        toolUseId: session.activePermission?.toolUseId,
+                        reason: nil
+                    )
                     onDecision()
                 }
                 .buttonStyle(MiniPromptButtonStyle(background: Color.white.opacity(0.12)))
 
                 if let scopedAction = session.scopedApprovalAction {
                     Button(AppLocalization.string(scopedAction.buttonTitleKey)) {
-                        sessionMonitor.approvePermission(sessionId: session.sessionId, forSession: true)
+                        sessionMonitor.approvePermission(
+                            sessionId: session.sessionId,
+                            toolUseId: session.activePermission?.toolUseId,
+                            forSession: true
+                        )
                         onDecision()
                     }
                     .buttonStyle(
@@ -107,7 +115,10 @@ struct MiniPromptView: View {
                 }
 
                 Button("Allow") {
-                    sessionMonitor.approvePermission(sessionId: session.sessionId)
+                    sessionMonitor.approvePermission(
+                        sessionId: session.sessionId,
+                        toolUseId: session.activePermission?.toolUseId
+                    )
                     onDecision()
                 }
                 .buttonStyle(MiniPromptButtonStyle(background: Color.white.opacity(0.92), foreground: .black))

@@ -633,12 +633,17 @@ struct NotchView: View {
                             sessionMonitor: sessionMonitor,
                             viewModel: viewModel
                         )
+                        // ChatView seeds @State (session, draft, history) from its
+                        // inputs once. Key it by session so switching the open chat
+                        // from A to B in place rebuilds it instead of keeping A.
+                        .id(liveSession.sessionId)
                     } else {
                         CodexSessionView(
                             session: liveSession,
                             sessionMonitor: sessionMonitor,
                             viewModel: viewModel
                         )
+                        .id(liveSession.sessionId)
                     }
                 }
             }
@@ -712,23 +717,30 @@ struct NotchView: View {
         let currentIds = Set(sessions.map { $0.stableId })
         let newPendingIds = currentIds.subtracting(previousPendingIds)
 
-        if areReminderNotificationsSuppressed {
+        // Bail out before any window-server query: this runs on every pending-list
+        // change, and CGWindowListCopyWindowInfo (inside the visibility check) is a
+        // synchronous main-thread call that is only needed when something is new.
+        guard !newPendingIds.isEmpty else {
             previousPendingIds = currentIds
             return
         }
 
-        let shouldSuppressAutoOpen = settings.smartSuppression &&
-            TerminalVisibilityDetector.isTerminalVisibleOnCurrentSpace()
+        if areReminderNotificationsSuppressed {
+            previousPendingIds = currentIds
+            return
+        }
 
         if viewModel.shouldSuppressAutomaticPresentation {
             previousPendingIds = currentIds
             return
         }
 
-        if !newPendingIds.isEmpty &&
-           viewModel.status == .closed &&
-           !shouldSuppressAutoOpen {
-            viewModel.notchOpen(reason: .notification)
+        if viewModel.status == .closed {
+            let shouldSuppressAutoOpen = settings.smartSuppression &&
+                TerminalVisibilityDetector.isTerminalVisibleOnCurrentSpace()
+            if !shouldSuppressAutoOpen {
+                viewModel.notchOpen(reason: .notification)
+            }
         }
 
         previousPendingIds = currentIds

@@ -425,6 +425,8 @@ struct FloatingPetContent: View {
                     sessionMonitor: sessionMonitor,
                     viewModel: viewModel
                 )
+                // Rebuild per session: ChatView seeds @State from its inputs once.
+                .id(liveSession.sessionId)
                 .frame(minHeight: 320)
             } else {
                 CodexSessionView(
@@ -432,6 +434,7 @@ struct FloatingPetContent: View {
                     sessionMonitor: sessionMonitor,
                     viewModel: viewModel
                 )
+                .id(liveSession.sessionId)
                 .frame(minHeight: 320)
             }
         }

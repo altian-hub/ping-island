@@ -132,15 +132,26 @@ struct SessionListView: View {
     }
 
     private func approveSession(_ session: SessionState) {
-        sessionMonitor.approvePermission(sessionId: session.sessionId)
+        sessionMonitor.approvePermission(
+            sessionId: session.sessionId,
+            toolUseId: session.activePermission?.toolUseId
+        )
     }
 
     private func approveSessionForScope(_ session: SessionState) {
-        sessionMonitor.approvePermission(sessionId: session.sessionId, forSession: true)
+        sessionMonitor.approvePermission(
+            sessionId: session.sessionId,
+            toolUseId: session.activePermission?.toolUseId,
+            forSession: true
+        )
     }
 
     private func rejectSession(_ session: SessionState) {
-        sessionMonitor.denyPermission(sessionId: session.sessionId, reason: nil)
+        sessionMonitor.denyPermission(
+            sessionId: session.sessionId,
+            toolUseId: session.activePermission?.toolUseId,
+            reason: nil
+        )
     }
 
     private func archiveSession(_ session: SessionState) {

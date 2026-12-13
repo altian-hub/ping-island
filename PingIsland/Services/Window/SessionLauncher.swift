@@ -1044,16 +1044,30 @@ actor SessionLauncher {
         return ordered
     }
 
+    /// URL schemes a session launch URL may use: the agent apps and IDE hosts that
+    /// Island builds launch URLs for (`SessionClientInfo.appLaunchURL`,
+    /// `ClientProfileRegistry.ideExtensionProfiles`), plus web links.
+    nonisolated static let allowedLaunchURLSchemes: Set<String> = {
+        var schemes: Set<String> = [
+            "codex", "vscode", "vscode-insiders", "cursor", "trae", "codebuddy",
+            "workbuddy", "qoder", "qoder-work", "https", "http"
+        ]
+        for profile in ClientProfileRegistry.ideExtensionProfiles {
+            schemes.insert(profile.uriScheme.lowercased())
+        }
+        return schemes
+    }()
+
     /// Parses a launch URL that came from session metadata (hook payloads may set
-    /// `launch_url`). Hook payloads are untrusted, so `file:` URLs (which would open
-    /// or run local files and apps) and URLs without a scheme are rejected.
+    /// `launch_url`). Hook payloads are untrusted, so only schemes in
+    /// `allowedLaunchURLSchemes` pass. `file:` URLs (which would open or run local
+    /// files and apps), URLs without a scheme and any other app's scheme are rejected.
     nonisolated static func safeLaunchURL(_ string: String?) -> URL? {
         guard let trimmed = string?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty,
               let url = URL(string: trimmed),
               let scheme = url.scheme?.lowercased(),
-              !scheme.isEmpty,
-              scheme != "file" else {
+              allowedLaunchURLSchemes.contains(scheme) else {
             return nil
         }
         return url

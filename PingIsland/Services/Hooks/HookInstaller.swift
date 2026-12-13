@@ -1935,16 +1935,15 @@ struct HookInstaller {
     /// destroy the user's file. Callers that must tell the difference should
     /// check `isUnmodifiableConfiguration(_:)` first.
     ///
-    /// `removingCommandPrefixes` is kept for API compatibility only. No
-    /// production path passes it: deleting user hooks by command prefix (for
-    /// example every `/Users/...` command) destroyed legitimate user hooks.
-    /// Island's own entries are found by `removingIslandManagedHookEntries`.
+    /// User hooks are never removed by command prefix: an old version deleted
+    /// every `/Users/...` command on remote installs, which destroyed
+    /// legitimate user hooks. Island's own entries are found by
+    /// `removingIslandManagedHookEntries`.
     nonisolated static func updatedConfigurationData(
         existingData: Data?,
         profile: ManagedHookClientProfile,
         customCommand: String,
         installing: Bool,
-        removingCommandPrefixes: [String] = [],
         pluginURL: URL? = nil
     ) -> Data {
         let json: [String: Any]
@@ -1964,7 +1963,6 @@ struct HookInstaller {
                 profile: profile,
                 customCommand: customCommand,
                 installing: installing,
-                removingCommandPrefixes: removingCommandPrefixes,
                 pluginURL: pluginURL
             )
         )
@@ -1975,7 +1973,6 @@ struct HookInstaller {
         profile: ManagedHookClientProfile,
         customCommand: String,
         installing: Bool,
-        removingCommandPrefixes: [String] = [],
         pluginURL: URL? = nil
     ) -> [String: Any] {
         var json = existing
@@ -1985,12 +1982,8 @@ struct HookInstaller {
             var hooks = json["hooks"] as? [String: Any] ?? [:]
             if installing {
                 for event in profile.events {
-                    let existingEvent = sanitizedHookEntries(
-                        hooks[event.name] as? [[String: Any]],
-                        removingCommandPrefixes: removingCommandPrefixes
-                    )
                     hooks[event.name] = normalizedHookEntries(
-                        existingEvent,
+                        hooks[event.name] as? [[String: Any]],
                         preferred: makeHookEntries(command: customCommand, event: event)
                     )
                 }
@@ -2025,35 +2018,6 @@ struct HookInstaller {
         }
 
         return json
-    }
-
-    /// Test-only compatibility path; see `updatedConfigurationData`.
-    private nonisolated static func sanitizedHookEntries(
-        _ entries: [[String: Any]]?,
-        removingCommandPrefixes: [String]
-    ) -> [[String: Any]]? {
-        guard !removingCommandPrefixes.isEmpty else { return entries }
-        return entries?.filter { entry in
-            !entryContainsCommand(entry, withPrefixes: removingCommandPrefixes)
-        }
-    }
-
-    private nonisolated static func entryContainsCommand(
-        _ entry: [String: Any],
-        withPrefixes prefixes: [String]
-    ) -> Bool {
-        if let command = hookCommandString(from: entry) {
-            return prefixes.contains { command.hasPrefix($0) }
-        }
-
-        if let nestedHooks = entry["hooks"] as? [[String: Any]] {
-            return nestedHooks.contains { hook in
-                guard let command = hookCommandString(from: hook) else { return false }
-                return prefixes.contains { command.hasPrefix($0) }
-            }
-        }
-
-        return false
     }
 
     // MARK: - Safe config file updates

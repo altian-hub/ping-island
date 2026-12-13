@@ -327,7 +327,7 @@ final class HookConfigSafetyTests: XCTestCase {
             socketPath: "/Users/me/.ping-island/run/agent-hook.sock"
         )
 
-        // Same call shape RemoteConnectorManager now uses: no prefix removal.
+        // Same call shape RemoteConnectorManager uses.
         let data = HookInstaller.updatedConfigurationData(
             existingData: Data(existingJSON.utf8),
             profile: profile,

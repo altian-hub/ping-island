@@ -151,6 +151,12 @@ final class AppleScriptInjectionTests: XCTestCase {
         XCTAssertNil(SessionLauncher.safeLaunchURL("FILE:///tmp/x.command"))
         XCTAssertNil(SessionLauncher.safeLaunchURL("/tmp/x.command"))
         XCTAssertNotNil(SessionLauncher.safeLaunchURL("codex://threads/abc"))
+        XCTAssertNotNil(SessionLauncher.safeLaunchURL("vscode://file/Users/me/proj"))
+        XCTAssertNotNil(SessionLauncher.safeLaunchURL("Cursor://file/Users/me/proj"))
+        XCTAssertNotNil(SessionLauncher.safeLaunchURL("https://example.com/x"))
+        XCTAssertNil(SessionLauncher.safeLaunchURL("x-apple.systempreferences:com.apple.preference.security"))
+        XCTAssertNil(SessionLauncher.safeLaunchURL("smb://evil.example/share"))
+        XCTAssertNil(SessionLauncher.safeLaunchURL("javascript:alert(1)"))
         XCTAssertNotNil(SessionLauncher.safeLaunchURL("cursor://file/Users/me/project"))
     }
 

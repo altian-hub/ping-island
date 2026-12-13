@@ -344,7 +344,8 @@
 "SCP 复制失败" = "SCP copy failed";
 "SSH 执行失败" = "SSH execution failed";
 "当前内置远程 bridge 仅支持 macOS 远程主机，检测到的是 %@ (%@)" = "The bundled remote bridge currently supports only macOS remote hosts. Detected %@ (%@).";
-"当前内置远程 bridge 仅支持 macOS 与 Linux 远程主机，检测到的是 %@ (%@)" = "The bundled remote bridge currently supports only macOS and Linux remote hosts. Detected %@ (%@).";
+"当前内置远程 bridge 仅支持 macOS 远程主机，检测到的是 %@ (%@)" = "The bundled remote bridge supports only macOS remote hosts. Detected %@ (%@).";
+"暂不支持 Linux 远程主机：Ping Island 不会从网络下载未经校验的 Linux bridge" = "Linux remote hosts are not supported yet: Ping Island does not download an unverified Linux bridge from the network.";
 "当前 Linux 远程 bridge 暂不支持架构 %@" = "The Linux remote bridge does not support architecture %@ yet";
 "Linux 远程 bridge 下载地址无效：%@" = "The Linux remote bridge download URL is invalid: %@";
 "无法从 GitHub Release 下载 Linux 远程 bridge（HTTP %lld）" = "Failed to download the Linux remote bridge from GitHub Release (HTTP %lld)";

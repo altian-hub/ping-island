@@ -343,7 +343,8 @@
 "SCP 复制失败" = "SCP 复制失败";
 "SSH 执行失败" = "SSH 执行失败";
 "当前内置远程 bridge 仅支持 macOS 远程主机，检测到的是 %@ (%@)" = "当前内置远程 bridge 仅支持 macOS 远程主机，检测到的是 %@ (%@)";
-"当前内置远程 bridge 仅支持 macOS 与 Linux 远程主机，检测到的是 %@ (%@)" = "当前内置远程 bridge 仅支持 macOS 与 Linux 远程主机，检测到的是 %@ (%@)";
+"当前内置远程 bridge 仅支持 macOS 远程主机，检测到的是 %@ (%@)" = "当前内置远程 bridge 仅支持 macOS 远程主机，检测到的是 %@ (%@)";
+"暂不支持 Linux 远程主机：Ping Island 不会从网络下载未经校验的 Linux bridge" = "暂不支持 Linux 远程主机：Ping Island 不会从网络下载未经校验的 Linux bridge";
 "当前 Linux 远程 bridge 暂不支持架构 %@" = "当前 Linux 远程 bridge 暂不支持架构 %@";
 "Linux 远程 bridge 下载地址无效：%@" = "Linux 远程 bridge 下载地址无效：%@";
 "无法从 GitHub Release 下载 Linux 远程 bridge（HTTP %lld）" = "无法从 GitHub Release 下载 Linux 远程 bridge（HTTP %lld）";

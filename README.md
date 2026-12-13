@@ -80,7 +80,7 @@ Ping Island also ships VS Code-compatible focus extensions for VS Code, Cursor, 
 
 OpenClaw is supported through a managed internal hook directory under `~/.openclaw/hooks/` plus transcript-aware session refresh from `~/.openclaw/agents/main/sessions/`. That combination lets Ping Island surface OpenClaw's lightweight message hooks quickly, then backfill the full conversation from the local session log once the assistant reply lands.
 
-SSH support is a core workflow, not a sidecar script. Ping Island can bootstrap a bridge onto a remote macOS or Linux host, rewrite the remote Claude-compatible hook config to use that bridge, and keep a bidirectional forwarding path back into the local menu-bar UI. That means approvals, follow-up questions, notifications, and jump-back routing from remote SSH terminals still land in the same Island surface on your Mac.
+SSH support is a core workflow, not a sidecar script. Ping Island can bootstrap a bridge onto a remote macOS host (Linux hosts are disabled for now; see below), rewrite the remote Claude-compatible hook config to use that bridge, and keep a bidirectional forwarding path back into the local menu-bar UI. That means approvals, follow-up questions, notifications, and jump-back routing from remote SSH terminals still land in the same Island surface on your Mac.
 
 The mascot GIFs used throughout this README are generated from the live `MascotView` implementation via `./scripts/render-mascots.sh`.
 
@@ -123,7 +123,7 @@ The generated files land in `releases/unsigned/` as `PingIsland-<version>.dmg` a
 
 To create signed and notarized release packages in GitHub Actions, configure the release secrets described in [docs/sparkle-release.md](docs/sparkle-release.md) and run `.github/workflows/release-packages.yml` against a `v*` tag or the manual workflow dispatch input.
 
-The same workflow also publishes a Linux `PingIslandBridge` asset that Ping Island can download when bootstrapping Linux SSH hosts.
+The same workflow also publishes a Linux `PingIslandBridge` asset. The app does not use it yet: Linux SSH hosts are disabled until the app can bundle the binary or check a pinned SHA-256.
 
 For the full notarized release flow and the GitHub Releases backed Sparkle appcast setup, see [docs/sparkle-release.md](docs/sparkle-release.md).
 
@@ -233,7 +233,7 @@ my-pack/
 - `Task error` checks `task.error`.
 - `Resource limit` checks `resource.limit`.
 
-Release builds can also publish a Linux `PingIslandBridge` artifact alongside the macOS app packages, which Ping Island uses when bootstrapping remote SSH hosts that are not running macOS.
+Release builds can also publish a Linux `PingIslandBridge` artifact alongside the macOS app packages, which the app does not use yet (Linux SSH hosts are disabled until the binary is bundled or hash-pinned).
 
 Sound packs can use `.wav`, `.mp3`, or `.ogg` files. If a selected pack does not provide a matching category for an event, Ping Island falls back to the macOS system sound selected for that event.
 

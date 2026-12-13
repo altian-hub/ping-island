@@ -2297,8 +2297,6 @@ private enum RemoteSSHCommandRunner {
 
 @MainActor
 private final class RemoteBridgeAssetResolver {
-    private let fileManager = FileManager.default
-
     func resolveBinaryURL(for probe: RemoteHostProbe) async throws -> URL {
         switch probe.operatingSystem.lowercased() {
         case "darwin":
@@ -2307,167 +2305,21 @@ private final class RemoteBridgeAssetResolver {
             }
             return localURL
         case "linux":
-            return try await downloadLinuxBridge(for: probe.architecture)
+            // Linux remotes are off: the only Linux bridge source was an unverified
+            // download from upstream's GitHub releases, and the binary would run on
+            // every remote hook event. Re-enable only with a bundled binary or a
+            // pinned SHA-256 from this fork's releases.
+            throw RemoteConnectorError.unsupportedRemotePlatform(
+                AppLocalization.string("暂不支持 Linux 远程主机：Ping Island 不会从网络下载未经校验的 Linux bridge")
+            )
         default:
             throw RemoteConnectorError.unsupportedRemotePlatform(
                 AppLocalization.format(
-                    "当前内置远程 bridge 仅支持 macOS 与 Linux 远程主机，检测到的是 %@ (%@)",
+                    "当前内置远程 bridge 仅支持 macOS 远程主机，检测到的是 %@ (%@)",
                     probe.operatingSystem,
                     probe.architecture
                 )
             )
         }
-    }
-
-    private func downloadLinuxBridge(for architecture: String) async throws -> URL {
-        let normalizedArch: String
-        switch architecture.lowercased() {
-        case "x86_64", "amd64":
-            normalizedArch = "x86_64"
-        default:
-            throw RemoteConnectorError.unsupportedRemotePlatform(
-                AppLocalization.format(
-                    "当前 Linux 远程 bridge 暂不支持架构 %@",
-                    architecture
-                )
-            )
-        }
-
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
-        let binaryAssetName = RemoteConnectorManager.remoteLinuxBridgeBinaryAssetName(normalizedArchitecture: normalizedArch)
-        let assetCandidates = [
-            (
-                archive: RemoteConnectorManager.remoteLinuxBridgeArchiveAssetName(normalizedArchitecture: normalizedArch),
-                binary: binaryAssetName
-            ),
-            (
-                archive: RemoteConnectorManager.remoteLinuxBridgeLegacyArchiveAssetName(normalizedArchitecture: normalizedArch),
-                binary: RemoteConnectorManager.remoteLinuxBridgeLegacyBinaryAssetName(normalizedArchitecture: normalizedArch)
-            )
-        ]
-        let cacheDirectory = fileManager.homeDirectoryForCurrentUser
-            .appendingPathComponent(".ping-island", isDirectory: true)
-            .appendingPathComponent("remote-cache", isDirectory: true)
-            .appendingPathComponent(version, isDirectory: true)
-        let cachedBinaryURL = cacheDirectory.appendingPathComponent(binaryAssetName)
-
-        if fileManager.isReadableFile(atPath: cachedBinaryURL.path) {
-            return cachedBinaryURL
-        }
-
-        try fileManager.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
-
-        for candidate in assetCandidates {
-            let cachedArchiveURL = cacheDirectory.appendingPathComponent(candidate.archive)
-            if fileManager.isReadableFile(atPath: cachedArchiveURL.path) {
-                try await extractLinuxBridgeArchive(
-                    archiveURL: cachedArchiveURL,
-                    expectedBinaryName: candidate.binary,
-                    destinationURL: cachedBinaryURL
-                )
-                return cachedBinaryURL
-            }
-        }
-
-        var downloadFailures: [String] = []
-        for candidate in assetCandidates {
-            let cachedArchiveURL = cacheDirectory.appendingPathComponent(candidate.archive)
-            let releaseURLString = "https://github.com/erha19/ping-island/releases/download/v\(version)/\(candidate.archive)"
-            guard let releaseURL = URL(string: releaseURLString) else {
-                downloadFailures.append(AppLocalization.format("下载地址无效：%@", releaseURLString))
-                continue
-            }
-
-            let (downloadedURL, response) = try await URLSession.shared.download(from: releaseURL)
-            guard let httpResponse = response as? HTTPURLResponse, 200..<300 ~= httpResponse.statusCode else {
-                downloadFailures.append(
-                    AppLocalization.format(
-                        "%@（HTTP %lld）",
-                        candidate.archive,
-                        (response as? HTTPURLResponse)?.statusCode ?? -1
-                    )
-                )
-                try? fileManager.removeItem(at: downloadedURL)
-                continue
-            }
-
-            if fileManager.fileExists(atPath: cachedArchiveURL.path) {
-                try fileManager.removeItem(at: cachedArchiveURL)
-            }
-            try fileManager.moveItem(at: downloadedURL, to: cachedArchiveURL)
-            try await extractLinuxBridgeArchive(
-                archiveURL: cachedArchiveURL,
-                expectedBinaryName: candidate.binary,
-                destinationURL: cachedBinaryURL
-            )
-            return cachedBinaryURL
-        }
-
-        throw RemoteConnectorError.remoteBridgeDownloadFailed(
-            AppLocalization.format(
-                "无法从 GitHub Release 下载 Linux 远程 bridge：%@",
-                downloadFailures.joined(separator: "；")
-            )
-        )
-    }
-
-    private func extractLinuxBridgeArchive(
-        archiveURL: URL,
-        expectedBinaryName: String,
-        destinationURL: URL
-    ) async throws {
-        let extractionDirectory = archiveURL.deletingLastPathComponent()
-            .appendingPathComponent(".extract-\(UUID().uuidString)", isDirectory: true)
-
-        try fileManager.createDirectory(at: extractionDirectory, withIntermediateDirectories: true)
-        defer { try? fileManager.removeItem(at: extractionDirectory) }
-
-        let extractionResult = await ProcessExecutor.shared.runWithResult(
-            "/usr/bin/ditto",
-            arguments: ["-x", "-k", archiveURL.path, extractionDirectory.path]
-        )
-
-        guard case .success = extractionResult else {
-            let message: String
-            switch extractionResult {
-            case .success:
-                message = ""
-            case .failure(let error):
-                message = error.localizedDescription
-            }
-            try? fileManager.removeItem(at: archiveURL)
-            throw RemoteConnectorError.remoteBridgeDownloadFailed(
-                AppLocalization.format("无法解压 Linux 远程 bridge 压缩包：%@", message)
-            )
-        }
-
-        guard let extractedBinaryURL = extractedBinaryURL(
-            named: expectedBinaryName,
-            inside: extractionDirectory
-        ) else {
-            try? fileManager.removeItem(at: archiveURL)
-            throw RemoteConnectorError.remoteBridgeDownloadFailed(
-                AppLocalization.format("Linux 远程 bridge 压缩包中缺少可执行文件：%@", expectedBinaryName)
-            )
-        }
-
-        if fileManager.fileExists(atPath: destinationURL.path) {
-            try fileManager.removeItem(at: destinationURL)
-        }
-        try fileManager.moveItem(at: extractedBinaryURL, to: destinationURL)
-        try fileManager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: destinationURL.path)
-    }
-
-    private func extractedBinaryURL(named expectedBinaryName: String, inside directory: URL) -> URL? {
-        guard let enumerator = fileManager.enumerator(at: directory, includingPropertiesForKeys: nil) else {
-            return nil
-        }
-
-        for case let candidate as URL in enumerator {
-            if candidate.lastPathComponent == expectedBinaryName {
-                return candidate
-            }
-        }
-        return nil
     }
 }

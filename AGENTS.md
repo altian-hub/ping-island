@@ -31,6 +31,7 @@ This file is a routing layer for coding agents working in this repo. Keep it sho
   - Terminal focus flows currently cover iTerm2, Ghostty, Terminal.app, tmux, and IDE-hosted terminals
 - Remote SSH forwarding and remote-host management: `PingIsland/Services/Remote/`
   - Remote hosts can bootstrap a bridge on the SSH target, rewrite remote Claude hooks, and attach a bidirectional forwarding channel back into PingIsland
+  - Linux remote hosts are disabled (`RemoteBridgeAssetResolver`): the old path downloaded an unverified bridge from upstream releases. Re-enable only with a bundled binary or a pinned SHA-256 from this fork's releases.
 - Provider/client routing: bridge envelopes are normalized in `PingIsland/Services/Hooks/HookSocketServer.swift`, stored on `SessionState`, and launched via `PingIsland/Services/Window/SessionLauncher.swift`
 - Client profile registry: installable hook clients and runtime client branding / recognition are centralized in `PingIsland/Models/ClientProfile.swift`
 - VS Code-compatible IDE focus extension install / URI launch: `PingIsland/Services/Window/IDEExtensionInstaller.swift`, `PingIsland/Services/Window/TerminalSessionFocuser.swift`

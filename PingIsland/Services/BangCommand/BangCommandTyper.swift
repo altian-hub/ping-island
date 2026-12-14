@@ -11,8 +11,10 @@
 //
 //  Targets, in order:
 //  - tmux pane id from the bridge (`TMUX_PANE`): `tmux [-S socket] send-keys`.
-//  - Ghostty: the single terminal whose working directory is the session cwd,
-//    via Ghostty's AppleScript `input text` / `send key "enter"`. No focus change.
+//  - Ghostty: the single terminal whose working directory is the folder the
+//    foreground `claude` was started in (its process cwd, via `lsof`), else the
+//    session cwd (which moves when the Bash tool `cd`s). Typed via Ghostty's
+//    AppleScript `input text` / `send key "enter"`. No focus change.
 //    (`send key` carries no text, so Shift+digit1 inserts nothing; `!` must go
 //    through `input text`.)
 //    Ghostty does not expose a terminal's tty, so >1 match → refuse.
@@ -124,7 +126,7 @@ enum BangCommandTyper {
         case .tmux(let pane, let socket):
             return await typeViaTmux(command: command, pane: pane, socket: socket)
         case .ghostty:
-            return await typeViaGhostty(command: command, cwd: session.cwd)
+            return await typeViaGhostty(command: command, cwd: session.cwd, tty: tty)
         case .iTerm:
             return await typeViaITerm(command: command, tty: tty)
         case .terminalApp:
@@ -209,14 +211,28 @@ enum BangCommandTyper {
 
     // MARK: - Ghostty
 
-    private static func typeViaGhostty(command: String, cwd: String) async -> Result<Void, BangCommandTypeError> {
-        let wanted = (cwd as NSString).standardizingPath
-        let idsScript = """
+    /// Directories to look for, in order: the folder `claude` was started in
+    /// (Ghostty's working directory for that terminal stays there while Claude
+    /// runs), then the session cwd (which moves when the Bash tool `cd`s).
+    nonisolated static func ghosttyMatchDirectories(launchDir: String?, sessionCwd: String) -> [String] {
+        var dirs: [String] = []
+        for raw in [launchDir, sessionCwd] {
+            guard let raw, raw.hasPrefix("/") else { continue }
+            let dir = (raw as NSString).standardizingPath
+            if !dirs.contains(dir) { dirs.append(dir) }
+        }
+        return dirs
+    }
+
+    /// Ids of Ghostty terminals whose working directory is `dir`; nil if the
+    /// AppleScript call failed.
+    private static func ghosttyTerminalIDs(workingDirectory dir: String) -> [String]? {
+        let script = """
         set out to ""
         tell application id "\(BangCommandTarget.ghosttyBundle)"
             repeat with t in terminals
                 try
-                    if (working directory of t) is \(appleScriptLiteral(wanted)) or (working directory of t) is \(appleScriptLiteral(wanted + "/")) then
+                    if (working directory of t) is \(appleScriptLiteral(dir)) or (working directory of t) is \(appleScriptLiteral(dir + "/")) then
                         set out to out & (id of t) & linefeed
                     end if
                 end try
@@ -224,11 +240,50 @@ enum BangCommandTyper {
         end tell
         return out
         """
-        guard let output = runAppleScript(idsScript) else { return .failure(.scriptFailed) }
-        let ids = output.split(whereSeparator: \.isNewline).map(String.init).filter { !$0.isEmpty }
-        guard ids.count == 1, let id = ids.first else {
-            return .failure(.ghosttyTerminalNotUnique(ids.count))
+        guard let output = runAppleScript(script) else { return nil }
+        return output.split(whereSeparator: \.isNewline).map(String.init).filter { !$0.isEmpty }
+    }
+
+    /// The cwd of the foreground `claude` process on the tty. Claude Code keeps
+    /// its process cwd at the launch folder; the Bash tool's `cd` does not move it.
+    nonisolated static func claudeLaunchDirectory(onTTY tty: String) async -> String? {
+        guard let ps = try? await ProcessExecutor.shared.run("/bin/ps", arguments: ["-t", tty, "-o", "pid=,stat=,comm="]),
+              let pid = foregroundClaudePID(psOutput: ps),
+              let lsof = try? await ProcessExecutor.shared.run("/usr/sbin/lsof", arguments: ["-a", "-p", String(pid), "-d", "cwd", "-Fn"])
+        else {
+            return nil
         }
+        return cwdFromLsof(lsof)
+    }
+
+    /// `ps -o pid=,stat=,comm=` → pid of the single foreground `claude`, else nil.
+    nonisolated static func foregroundClaudePID(psOutput: String) -> Int32? {
+        let pids: [Int32] = psOutput.split(separator: "\n").compactMap { line in
+            let parts = line.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+            guard parts.count == 3, parts[1].contains("+"),
+                  (parts[2].trimmingCharacters(in: .whitespaces) as NSString).lastPathComponent == "claude"
+            else { return nil }
+            return Int32(parts[0])
+        }
+        return pids.count == 1 ? pids[0] : nil
+    }
+
+    /// `lsof -Fn` output → the `n<path>` field, if it is an absolute path.
+    nonisolated static func cwdFromLsof(_ output: String) -> String? {
+        output.split(separator: "\n")
+            .first { $0.hasPrefix("n/") }
+            .map { String($0.dropFirst()) }
+    }
+
+    private static func typeViaGhostty(command: String, cwd: String, tty: String) async -> Result<Void, BangCommandTypeError> {
+        let launchDir = await claudeLaunchDirectory(onTTY: tty)
+        var id: String?
+        for dir in ghosttyMatchDirectories(launchDir: launchDir, sessionCwd: cwd) {
+            guard let ids = ghosttyTerminalIDs(workingDirectory: dir) else { return .failure(.scriptFailed) }
+            if ids.count == 1 { id = ids[0]; break }
+            if ids.count > 1 { return .failure(.ghosttyTerminalNotUnique(ids.count)) }
+        }
+        guard let id else { return .failure(.ghosttyTerminalNotUnique(0)) }
 
         let target = "(first terminal whose id is \(appleScriptLiteral(id)))"
         let bang = """

@@ -190,6 +190,41 @@ final class BangCommandDetectorTests: XCTestCase {
         XCTAssertFalse(BangCommandTyper.claudeIsForeground(psOutput: ""))
     }
 
+    func testForegroundClaudePID() {
+        XCTAssertEqual(BangCommandTyper.foregroundClaudePID(psOutput: "43033 Ss   -zsh\n 4881 S+   claude\n"), 4881)
+        XCTAssertEqual(BangCommandTyper.foregroundClaudePID(psOutput: "12 S+   /Users/x/.local/bin/claude\n"), 12)
+        // Claude exited or backgrounded.
+        XCTAssertNil(BangCommandTyper.foregroundClaudePID(psOutput: "43033 Ss+  -zsh\n"))
+        XCTAssertNil(BangCommandTyper.foregroundClaudePID(psOutput: "43033 Ss+  -zsh\n4881 T    claude\n"))
+        // Two foreground claudes: ambiguous.
+        XCTAssertNil(BangCommandTyper.foregroundClaudePID(psOutput: "1 S+ claude\n2 S+ claude\n"))
+        XCTAssertNil(BangCommandTyper.foregroundClaudePID(psOutput: ""))
+    }
+
+    func testCwdFromLsof() {
+        XCTAssertEqual(BangCommandTyper.cwdFromLsof("p4881\nfcwd\nn/Users/x/my repo\n"), "/Users/x/my repo")
+        XCTAssertNil(BangCommandTyper.cwdFromLsof("p4881\nfcwd\n"))
+        XCTAssertNil(BangCommandTyper.cwdFromLsof(""))
+    }
+
+    func testGhosttyMatchDirectoriesPreferLaunchFolder() {
+        XCTAssertEqual(
+            BangCommandTyper.ghosttyMatchDirectories(launchDir: "/Users/x/repo", sessionCwd: "/Users/x/repo/wt"),
+            ["/Users/x/repo", "/Users/x/repo/wt"]
+        )
+        // Same folder after standardizing: tried once.
+        XCTAssertEqual(
+            BangCommandTyper.ghosttyMatchDirectories(launchDir: "/Users/x/repo/", sessionCwd: "/Users/x/repo"),
+            ["/Users/x/repo"]
+        )
+        // Launch folder unknown: session cwd only.
+        XCTAssertEqual(
+            BangCommandTyper.ghosttyMatchDirectories(launchDir: nil, sessionCwd: "/Users/x/repo/wt"),
+            ["/Users/x/repo/wt"]
+        )
+        XCTAssertEqual(BangCommandTyper.ghosttyMatchDirectories(launchDir: "relative", sessionCwd: ""), [])
+    }
+
     func testAppleScriptLiteralIsInert() {
         XCTAssertEqual(BangCommandTyper.appleScriptLiteral("a\"b\\c"), "\"a\\\"b\\\\c\"")
         XCTAssertEqual(BangCommandTyper.appleScriptLiteral("x\ny"), "\"xy\"")

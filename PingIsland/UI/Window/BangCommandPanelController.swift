@@ -33,6 +33,17 @@ final class BangCommandPanelController {
                 self?.update(rowCount: pending.count, hasFailure: notice != nil)
             }
             .store(in: &cancellables)
+
+        // Monitor plugged/unplugged, resolution or arrangement changed: the
+        // frame computed at show time can now be off screen. Re-anchor on the
+        // next turn so ScreenSelector's own refresh has run first.
+        NotificationCenter.default
+            .publisher(for: NSApplication.didChangeScreenParametersNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                DispatchQueue.main.async { self?.position() }
+            }
+            .store(in: &cancellables)
     }
 
     private func update(rowCount: Int, hasFailure: Bool) {
@@ -64,12 +75,15 @@ final class BangCommandPanelController {
 
     private func position() {
         guard let panel, let hostingView else { return }
-        let height = max(hostingView.fittingSize.height, 44)
-        let screen = ScreenSelector.shared.selectedScreen ?? NSScreen.main
+        // selectedScreen is cached; refresh so a disconnected or resized
+        // display never supplies a stale frame.
+        ScreenSelector.shared.refreshScreens()
+        let screen = ScreenSelector.shared.selectedScreen ?? NSScreen.main ?? NSScreen.screens.first
         guard let visible = screen?.visibleFrame else { return }
+        let height = min(max(hostingView.fittingSize.height, 44), visible.height - 2 * Metrics.inset)
         let origin = CGPoint(
-            x: visible.maxX - Metrics.width - Metrics.inset,
-            y: visible.maxY - height - Metrics.inset
+            x: max(visible.minX + Metrics.inset, visible.maxX - Metrics.width - Metrics.inset),
+            y: max(visible.minY + Metrics.inset, visible.maxY - height - Metrics.inset)
         )
         panel.setFrame(NSRect(origin: origin, size: CGSize(width: Metrics.width, height: height)), display: true)
     }
